@@ -105,6 +105,60 @@ class Tile:
 
 
 @dataclass(frozen=True)
+class Affine:
+    """偏移量的仿射描述：``index[i0..in] = const + Σ axis[d]*idx_d + Σ coef*values[tid]``。
+
+    为什么要有这个结构
+    ------------------
+    ``tl.load(buf, offsets, mask)`` 里的 offsets 在真实 GPU 上是**每个 lane 自己算的地址**，
+    所以参考实现只能退化成花纹下标（gather）：``np.clip`` 一趟、``buf[safe]`` 一趟、
+    ``np.where`` 又一趟，三趟全是带宽。但绝大多数 kernel 的地址其实是仿射的
+    （``pid*BLOCK + arange``），这种模式 numpy 根本不需要 gather ——
+    ``np.lib.stride_tricks.as_strided`` 造一个零拷贝视图就够，系数为 0 的轴天然对应 stride 0。
+
+    本结构就是「地址是否仿射」的可判定证据：``axis`` 是每个 tile 轴的整数系数
+    （与 ``tile.shape`` 等长），``terms`` 是 ``program_id`` 这类运行时标量的线性项。
+
+    它**不进** ``Tile.attrs``：:mod:`gkern.compiler.passes` 用 ``repr(attrs)`` 做签名，
+    clone 时又原样搬运旧 tile id（``_copy_tile``），把带 id 的结构塞进 attrs 会在重编号后
+    静默指错。正确位置是 :attr:`Program.affines` 这张按 offsets tile id 索引的侧表，
+    由 :meth:`Program.emit` 每次重新推导，所以 clone/融合后自动跟着新 id 走。
+    """
+
+    const: int = 0
+    axis: Tuple[int, ...] = ()
+    terms: Tuple[Tuple[int, int], ...] = ()
+
+    def padded(self, ndim: int) -> Tuple[int, ...]:
+        """把轴系数左补零到 ``ndim``（numpy 广播按右对齐）。"""
+        if len(self.axis) > ndim:
+            raise ValueError(f"仿射轴数 {len(self.axis)} 超过目标形状维数 {ndim}")
+        return (0,) * (ndim - len(self.axis)) + self.axis
+
+    def add(self, other: Affine, ndim: int) -> Affine:
+        a, b = self.padded(ndim), other.padded(ndim)
+        terms: Dict[int, int] = {}
+        for tid, coef in self.terms + other.terms:
+            terms[tid] = terms.get(tid, 0) + coef
+        return Affine(const=self.const + other.const,
+                      axis=tuple(x + y for x, y in zip(a, b)),
+                      terms=tuple(sorted((t, c) for t, c in terms.items() if c)))
+
+    def scaled(self, k: int) -> Affine:
+        return Affine(const=self.const * k,
+                      axis=tuple(c * k for c in self.axis),
+                      terms=tuple((t, c * k) for t, c in self.terms))
+
+    def broadcast_to(self, ndim: int) -> Affine:
+        return Affine(const=self.const, axis=self.padded(ndim), terms=self.terms)
+
+    def expanded(self, axis: int) -> Affine:
+        ax = list(self.axis)
+        ax.insert(axis, 0)
+        return Affine(const=self.const, axis=tuple(ax), terms=self.terms)
+
+
+@dataclass(frozen=True)
 class StoreInstr:
     """写全局内存。value/offsets/mask 都指向 Tile 的 id。"""
 
@@ -143,6 +197,10 @@ class Program:
     smem: Dict[str, Tuple[Tuple[int, ...], np.dtype]] = field(default_factory=dict)
     grid: Tuple[int, ...] = (1,)
     num_warps: int = 4
+    # 偏移量的仿射侧表：keys 是 offsets tile 的 id，值是它的 Affine 描述。
+    # 放在这里而不是 Tile.attrs，是因为 passes 里 clone/融合会重编号 tile，
+    # 侧表在 emit 时重算，attrs 则会被原样搬运（详见 Affine 的文档）。
+    affines: Dict[int, Affine] = field(default_factory=dict)
 
     # ---- 构造 -----------------------------------------------------------
     def emit(self, op: str, shape: Sequence[int], dtype: np.dtype,
@@ -156,6 +214,9 @@ class Program:
             attrs=dict(attrs),
         )
         self.instrs.append(tile)
+        aff = _affine_of(self, tile)
+        if aff is not None:
+            self.affines[tile.id] = aff
         return tile
 
     def emit_store(self, buffer: str, offsets: Tile, value: Tile,
@@ -212,10 +273,9 @@ class Program:
         )
         for node in self.instrs:
             if isinstance(node, Tile):
-                p.instrs.append(
-                    Tile(id=node.id, op=node.op, shape=node.shape, dtype=node.dtype,
-                         args=node.args, attrs=dict(node.attrs))
-                )
+                # 走 emit 而不是直接 append：仿射侧表要跟着一起重建，
+                # 否则 clone 出来的程序会静默丢掉快速路径。
+                p.emit(node.op, node.shape, node.dtype, node.args, **dict(node.attrs))
             elif isinstance(node, SmemStoreInstr):
                 p.instrs.append(
                     SmemStoreInstr(smem=node.smem, offsets=node.offsets,
@@ -230,3 +290,62 @@ class Program:
 
     def __repr__(self) -> str:  # pragma: no cover - 调试用
         return f"Program({self.name}, instrs={len(self.instrs)}, grid={self.grid})"
+
+
+# ---------------------------------------------------------------------------
+# 仿射推导
+# ---------------------------------------------------------------------------
+def _scalar_of(program: Program, tid: int) -> Optional[int]:
+    """取一个「标量整数常量」tile 的值；不是常量就返回 None。"""
+    node = program.instrs[tid]
+    if not isinstance(node, Tile) or node.op != "const" or node.shape:
+        return None
+    value = node.attrs.get("value")
+    if isinstance(value, bool) or not isinstance(value, (int, np.integer)):
+        return None
+    return int(value)
+
+
+def _affine_of(program: Program, tile: Tile) -> Optional[Affine]:
+    """推导一条指令结果的仿射描述；推不出来（或语义上不是仿射）就返回 ``None``。
+
+    只覆盖地址计算里真正会出现的那几种形态：``program_id`` / ``arange`` /
+    整数常量 / 逐元素 ``add`` / 乘标量常量 / 广播与升维。其余一律 None——
+    **推不出来必须退回 gather**，宁可慢也不能把非仿射地址当成仿射算。
+    """
+    op = tile.op
+    if op == "program_id":
+        return Affine(terms=((tile.id, 1),))
+    if op == "arange":
+        start = int(tile.attrs["start"])
+        end = int(tile.attrs["end"])
+        if end - start != tile.shape[0]:
+            return None
+        return Affine(const=start, axis=(1,))
+    if op == "const":
+        value = _scalar_of(program, tile.id)
+        return None if value is None else Affine(const=value)
+    if op == "add":
+        a = program.affines.get(tile.args[0])
+        b = program.affines.get(tile.args[1])
+        if a is None or b is None:
+            return None
+        return a.add(b, len(tile.shape))
+    if op == "mul":
+        # 只接受「仿射 × 标量常量」；两边都是仿射就是二次地址，不是线性偏移
+        for aff_tid, other_tid in ((tile.args[0], tile.args[1]),
+                                   (tile.args[1], tile.args[0])):
+            aff = program.affines.get(aff_tid)
+            if aff is None:
+                continue
+            k = _scalar_of(program, other_tid)
+            if k is not None:
+                return aff.scaled(k)
+        return None
+    if op == "broadcast":
+        aff = program.affines.get(tile.args[0])
+        return None if aff is None else aff.broadcast_to(len(tile.shape))
+    if op == "expand_dims":
+        aff = program.affines.get(tile.args[0])
+        return None if aff is None else aff.expanded(int(tile.attrs.get("axis", 0)))
+    return None

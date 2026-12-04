@@ -61,14 +61,14 @@ cuBLAS 1024³ matmul 结果有限）。唯一仍然缺的是 **CUDA 工具链**�
 ```bash
 cd gpgpu-kernel-lab
 # 方式 A（推荐，避免 PEP 668 externally-managed 报错）：源码直跑，不安装
-PYTHONPATH=src python3 -m pytest            # 180 个用例通过（2026-12-04 实测：本机未构建 gkern_cpp 时 180 passed / 0 skipped）
+PYTHONPATH=src python3 -m pytest            # 194 个用例通过（2026-12-04 实测：本机未构建 gkern_cpp 时 194 passed / 0 skipped）
 PYTHONPATH=src python3 examples/quickstart.py
 PYTHONPATH=src python3 benchmarks/run_benchmarks.py
 
 # 方式 B（正常 venv 内）：editable 安装后直接 pytest
 python3 -m venv .venv && source .venv/bin/activate
 pip install -e ".[dev]"                       # numpy + torch + pytest（可再加 pybind11）
-pytest                                        # 同上 180 个用例
+pytest                                        # 同上 194 个用例
 ```
 
 2026-11-01 实测：宿主机是 PEP 668 externally-managed（`pip install -e .` 被拒），
@@ -455,13 +455,13 @@ PYTHONPATH=src python3 benchmarks/gpu_bench.py --peak-json benchmarks/results/de
 ## 测试与自检闸
 
 ```bash
-PYTHONPATH=src python3 -m pytest              # 180 passed（2026-12-04 实测：本机未构建 gkern_cpp，0 skipped）
+PYTHONPATH=src python3 -m pytest              # 194 passed（2026-12-04 实测：本机未构建 gkern_cpp，0 skipped）
 PYTHONPATH=src python3 scripts/verify_numbers.py            # 重算文档里每个数字
 PYTHONPATH=src python3 scripts/verify_numbers.py --selftest # 证明这个闸会红
 ```
 
-仓库现有 **153 个测试函数**，pytest 收集 **180 条用例**（2026-12-04 实测：本机未构建
-C++ 扩展时 180 passed / 0 skipped）。这个「函数个数」被 `verify_numbers.py` 当断言盯着——
+仓库现有 **160 个测试函数**，pytest 收集 **194 条用例**（2026-12-04 实测：本机未构建
+C++ 扩展时 194 passed / 0 skipped）。这个「函数个数」被 `verify_numbers.py` 当断言盯着——
 用例数会随可选扩展变，函数个数不会，所以拿它做机器无关的文档闸。
 
 `scripts/verify_numbers.py` 是「文档数字会漂移」这个问题的可执行对策：它把

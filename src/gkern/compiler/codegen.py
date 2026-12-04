@@ -15,7 +15,7 @@ from typing import Dict, Iterable, Optional
 
 import numpy as np
 
-from .ir import Program, SmemStoreInstr, StoreInstr, Tile
+from .ir import Affine, Program, SmemStoreInstr, StoreInstr, Tile
 from ..gpgpu.memory import MemoryStats, SharedMemory
 
 _BINARY = {
@@ -115,8 +115,9 @@ def execute(program: Program, buffers: Dict[str, np.ndarray],
         _execute_grid(program, buffers)
     else:
         st = stats if stats is not None else MemoryStats()
+        fast = _fast_tiles(program, buffers)     # 与 block 无关，整轮只算一次
         for pid_coord in _grid_offsets(program.grid):
-            _execute_block(program, buffers, pid_coord, st)
+            _execute_block(program, buffers, pid_coord, st, fast)
     return {name: buffers[name] for name in program.outputs}
 
 
@@ -218,6 +219,7 @@ def _execute_grid(program: Program, buffers: Dict[str, np.ndarray]) -> None:
     pids = list(_grid_offsets(program.grid))
     ndim = len(tuple(program.grid))
     step = _batch_blocks(program)
+    fast = _fast_tiles(program, buffers)      # 判据只算一遍，逐条指令只剩字典查找
     for start in range(0, len(pids), step):
         chunk = pids[start:start + step]
         nb = len(chunk)
@@ -226,18 +228,21 @@ def _execute_grid(program: Program, buffers: Dict[str, np.ndarray]) -> None:
         values: Dict[int, np.ndarray] = {}
         for node in program.instrs:
             if isinstance(node, StoreInstr):
-                _scatter(buffers, node, values, nb)
+                _scatter(buffers, node, values, nb, fast)
             else:
-                values[node.id] = _eval(node, values, buffers, pid_vec, {}, nb)
+                values[node.id] = _eval(node, values, buffers, pid_vec, {}, nb, fast)
 
 
 def _scatter(buffers: Dict[str, np.ndarray], node: StoreInstr,
-             values: Dict[int, np.ndarray], nb: int = 0) -> None:
+             values: Dict[int, np.ndarray], nb: int = 0,
+             fast: Optional[Dict[int, tuple]] = None) -> None:
     """把一块 tile 写回全局内存。``nb > 0`` 表示 offsets/value 带 batch 轴。"""
     offs = values[node.offsets]
     val = values[node.value]
     mask = values[node.mask] if node.mask is not None else None
     buf = buffers[node.buffer].reshape(-1)   # GPU 的地址空间是一维的
+    if _affine_store(buf, node, offs, val, mask, values, nb, fast):
+        return
     if nb:
         nd = max(offs.ndim, val.ndim, 0 if mask is None else mask.ndim)
         offs, val = _align(offs, nd), _align(val, nd)
@@ -253,7 +258,8 @@ def _scatter(buffers: Dict[str, np.ndarray], node: StoreInstr,
 
 
 def _execute_block(program: Program, buffers: Dict[str, np.ndarray],
-                   pid_coord: tuple, stats: MemoryStats) -> None:
+                   pid_coord: tuple, stats: MemoryStats,
+                   fast: Optional[Dict[int, tuple]] = None) -> None:
     values: Dict[int, np.ndarray] = {}
     # 共享内存是「每个 block 一份」，所以在这里按 block 新建（不是每个 program 共享）
     smem = {
@@ -261,6 +267,8 @@ def _execute_block(program: Program, buffers: Dict[str, np.ndarray],
                            item_bytes=np.dtype(dtype).itemsize)
         for name, (shape, dtype) in program.smem.items()
     }
+    if fast is None:                        # 直接调本函数时自己建一份
+        fast = _fast_tiles(program, buffers)
     for node in program.instrs:
         if isinstance(node, SmemStoreInstr):
             offs = np.asarray(values[node.offsets], dtype=np.int64)
@@ -273,18 +281,203 @@ def _execute_block(program: Program, buffers: Dict[str, np.ndarray],
                                   np.broadcast_to(mask, shape))
             continue
         if isinstance(node, StoreInstr):
-            _scatter(buffers, node, values)
+            _scatter(buffers, node, values, 0, fast)
             continue
-        values[node.id] = _eval(node, values, buffers, pid_coord, smem)
+        values[node.id] = _eval(node, values, buffers, pid_coord, smem, 0, fast)
+
+
+def _affine_base(aff: Affine, values: Dict[int, np.ndarray]) -> Optional[np.ndarray]:
+    """把仿射描述的常量项算成基址：逐 block 是标量，整批模式是 ``(nb,)`` 向量。"""
+    base = np.int64(aff.const)
+    for tid, coef in aff.terms:
+        vec = values.get(tid)
+        if vec is None:                      # 依赖的 tile 不是标量 → 不敢当基址
+            return None
+        arr = np.asarray(vec, dtype=np.int64)
+        if arr.ndim > 1:
+            return None
+        base = base + arr * np.int64(coef)
+    return base
+
+
+# 视图路线的最小数据量。门槛的作用不是「避免变慢」——放行表的判据已经提到循环外，
+# 16 KiB 档现在实测中性（0.99–1.00×）——而是 gather 本来就很便宜的时候不必白付造视图的
+# 固定开销。2026-12-04 同进程交替 A/B（25 轮、取最小 20% 样本均值）：
+# vector_add n=4096（16 KiB）0.99×、softmax_rows 64×64（16 KiB）1.00×、
+# softmax_rows 64×256（64 KiB）1.18×，门槛取两者之间。
+_MIN_VIEW_BYTES = 32 * 1024
+
+
+def _is_dense_block(aff: Affine, shape: tuple) -> bool:
+    """``_affine_span`` 的布尔版：这组轴系数能不能拼成**连续块**。
+
+    从最右轴往左走，第 d 轴的系数必须正好等于右边各轴长度之积；有一个不等就是跨步。
+    只看形状和系数（都是编译期已知的整数），所以不满足时**一次数据都不用碰**——
+    先判、再算才是要点：早先的版本是「先造跨步视图、再看它连不连续」，matmul 那种
+    永远不会连续的分块因此白付了 as_strided/diff 的开销，反而比原来的 gather 慢 10%。
+    """
+    return _affine_span(aff, shape) is not None
+
+
+def _affine_span(aff: Optional[Affine], shape: tuple) -> Optional[int]:
+    """静态判据：返回这块数据跨多少个元素（连续块），不合格返回 ``None``。
+
+    只碰整数（形状、系数），不碰数据。两道判据：轴数对得上、拼得成连续块
+    （系数从右往左正好等于右邻各轴长度之积，这条同时蕴含系数非负）。
+    放行后调用方拿到 span，用来判「数据量够不够摊平固定开销」。
+    """
+    if aff is None or len(aff.axis) != len(shape):
+        return None
+    expected = 1
+    for d in range(len(shape) - 1, -1, -1):
+        if aff.axis[d] != expected:
+            return None
+        expected *= shape[d]
+    return expected
+
+
+def _fast_tiles(program: Program, buffers: Dict[str, np.ndarray],
+                ) -> Dict[int, tuple]:
+    """每次 execute 只算一遍的放行表：offsets tile id → (Affine, span, itemsize)。
+
+    为什么要有这张表：判据一次只花一微秒量级，但**每条访存指令都要问一次**，而 16 KiB
+    级的小 kernel 整次执行才 0.2 ms——逐条问的版本实测把 ``vector_add n=4096`` 拖慢 5%，
+    提到循环外之后该用例回到 0.99×（2026-12-04 同进程交替 A/B）。逐条指令只剩一次
+    字典查找，且与 nb 无关：整批路径每轮建一次，逐 block 路径在 execute 里建一次。
+    真正的数据量门槛（依赖本次的 nb）留在 :func:`_affine_load` 里，一个整数比较。
+    """
+    table: Dict[int, tuple] = {}
+    for node in program.instrs:
+        if isinstance(node, Tile) and node.op == "load":
+            tid, buffer, shape = node.args[0], node.attrs.get("buffer"), node.shape
+        elif isinstance(node, StoreInstr):
+            tid, buffer, shape = node.offsets, node.buffer, program.tile(node.offsets).shape
+        else:
+            continue
+        buf = buffers.get(buffer)
+        aff = program.affines.get(tid)
+        span = _affine_span(aff, shape)
+        if buf is not None and buf.size > 0 and span is not None:
+            table.setdefault(tid, (aff, span, buf.dtype.itemsize))
+        else:                       # 同一个 offsets 只要有一处不合格，整块不放行
+            table.pop(tid, None)
+    return table
+
+
+def _affine_view(buf: np.ndarray, aff: Affine, shape: tuple, base,
+                 nb: int) -> Optional[np.ndarray]:
+    """仿射地址 → 零拷贝视图；任何一条不满足就返回 ``None``，调用方退回 gather。
+
+    四道保险：形状对得上、**连续块**（:func:`_is_dense_block`）、每个 lane 的地址都落在
+    ``[0, len(buf))``、整批模式下各 block 首尾相接（否则一个 as_strided 表达不了）。
+    这些全是可判定条件，判不出来就不许猜——宁可慢，也不能把非仿射当仿射算。
+
+    为什么只认连续块：跨步视图确实也零拷贝，但省下的是 gather，赔上的是**下游**——
+    numpy 在跨步数组上做广播/归约（matmul 分块紧接着要算 ``(BM,1,BK)×(1,BK,BN)``）
+    比在连续数组上慢。2026-12-04 同进程交替 A/B（关/开，25 轮取最小 20% 样本均值）：
+    ``vector_add n=65536`` 2.06×、``n=262144`` 5.20×、``softmax_rows 64×1024`` 1.57×、
+    ``scale_gelu`` 1.16×，而 ``matmul_tiled`` 在 tile=16/32/64 上分别是 0.95×/1.00×/1.07×
+    （中性；更早一版「先造视图再判连续性」时亏 6–11%）。matmul 的分块行距等于 K，
+    天然不连续，于是自动退回 gather。
+    """
+    if base is None or len(aff.axis) != len(shape):
+        return None
+    if any(c < 0 for c in aff.axis) or not _is_dense_block(aff, shape):
+        return None
+    itemsize = buf.dtype.itemsize
+    span = sum(c * (s - 1) for c, s in zip(aff.axis, shape))
+    n = buf.shape[0]
+    if nb:
+        bases = np.ascontiguousarray(
+            np.broadcast_to(np.asarray(base, dtype=np.int64), (nb,)))
+        steps = np.diff(bases)
+        if steps.size and not bool(np.all(steps == steps[0])):
+            return None                      # 基址不等距：整批视图表达不了
+        first = int(bases[0])
+        step = int(steps[0]) if steps.size else 0
+        if first < 0 or first + step * (nb - 1) + span > n - 1:
+            return None
+        block = span + 1
+        if steps.size and step != block:
+            return None                      # 块间不首尾相接：整批视图不是连续块
+        strides = (step * itemsize,) + tuple(c * itemsize for c in aff.axis)
+        return np.lib.stride_tricks.as_strided(
+            buf[first:], shape=(nb,) + tuple(shape), strides=strides)
+    first = int(base)
+    if first < 0 or first + span > n - 1:
+        return None
+    return np.lib.stride_tricks.as_strided(
+        buf[first:], shape=tuple(shape),
+        strides=tuple(c * itemsize for c in aff.axis))
+
+
+def _affine_load(node: Tile, values: Dict[int, np.ndarray], buf: np.ndarray,
+                 nb: int, fast: Optional[Dict[int, tuple]]) -> Optional[np.ndarray]:
+    """``tl.load`` 的仿射快速路径；返回 ``None`` 表示这次命中不了，走通用 gather。
+
+    与通用路径的唯一差别是**读**：通用路径 clip 一趟、``buf[safe]`` 一趟、``where``
+    又一趟；这里地址证明在界内之后直接拿 stride 视图，mask 全真时连 ``where`` 都省了
+    （视图零拷贝）。语义仍然逐字节一致：越界位置照样替换成 ``other``。
+    """
+    entry = fast.get(node.args[0]) if fast else None
+    if entry is None:
+        return None
+    aff, span, itemsize = entry
+    if (span + 1) * (nb or 1) * itemsize < _MIN_VIEW_BYTES:
+        return None
+    view = _affine_view(buf, aff, node.shape, _affine_base(aff, values), nb)
+    if view is None:
+        return None
+    if len(node.args) < 2:
+        return view
+    valid = np.asarray(values[node.args[1]], dtype=bool)
+    if nb and valid.ndim < view.ndim:
+        valid = _align(valid, view.ndim)
+    if valid.shape != view.shape:
+        valid = np.broadcast_to(valid, view.shape)
+    if valid.all():                          # 整块都在界内：视图直接交出去
+        return view
+    return np.where(valid, view, np.asarray(node.attrs.get("other", 0.0), dtype=buf.dtype))
+
+
+def _affine_store(buf: np.ndarray, node: StoreInstr, offs: np.ndarray,
+                  val: np.ndarray, mask, values: Dict[int, np.ndarray], nb: int,
+                  fast: Optional[Dict[int, tuple]]) -> bool:
+    """``tl.store`` 的仿射快速路径；返回 True 表示已经写完，调用方直接返回。
+
+    只在「mask 全真（或无 mask）」时走视图直写：带 mask 的地址重复（stride 0 的广播轴、
+    重叠视图）会让写顺序影响结果，那是有定义的 gather 语义，不能拿视图替换。
+    """
+    entry = fast.get(node.offsets) if fast else None
+    if entry is None:
+        return False
+    aff, span, itemsize = entry
+    if (span + 1) * (nb or 1) * itemsize < _MIN_VIEW_BYTES:
+        return False
+    shape = tuple(offs.shape[1:]) if nb else tuple(offs.shape)
+    if mask is not None and not np.asarray(mask, dtype=bool).all():
+        return False
+    view = _affine_view(buf, aff, shape, _affine_base(aff, values), nb)
+    if view is None:
+        return False
+    dst = val
+    if nb and np.ndim(dst) < view.ndim:
+        dst = _align(dst, view.ndim)
+    view[...] = dst
+    return True
 
 
 def _eval(node: Tile, values: Dict[int, np.ndarray],
           buffers: Dict[str, np.ndarray], pid_coord: tuple,
-          smem: Dict[str, SharedMemory], nb: int = 0) -> np.ndarray:
+          smem: Dict[str, SharedMemory], nb: int = 0,
+          fast: Optional[Dict[int, tuple]] = None) -> np.ndarray:
     """执行一条 IR 指令。
 
     ``nb == 0`` 是逐 block 模式；``nb > 0`` 是整批模式，此时 ``pid_coord`` 是
     一组长度 = nb 的向量，每条指令的结果规整成 ``(nb,) + node.shape``。
+
+    ``fast`` 是 :func:`_fast_tiles` 建好的放行表（offsets tile id → 仿射 + 跨度）：
+    命中且地址确实在界内时，访存走零拷贝视图而不是花纹下标，见 :func:`_affine_load`。
     """
     op = node.op
     if op == "program_id":
@@ -300,9 +493,12 @@ def _eval(node: Tile, values: Dict[int, np.ndarray],
         return _ensure(np.arange(node.attrs["start"], node.attrs["end"],
                                  dtype=np.int64), node.shape, nb)
     if op == "load":
-        offs = np.asarray(values[node.args[0]], dtype=np.int64)
         buf = buffers[node.attrs["buffer"]].reshape(-1)   # 线性地址空间
         other = node.attrs.get("other", 0.0)
+        hit = _affine_load(node, values, buf, nb, fast)
+        if hit is not None:
+            return hit
+        offs = np.asarray(values[node.args[0]], dtype=np.int64)
         if len(node.args) > 1:
             m = values[node.args[1]]
             if nb:
