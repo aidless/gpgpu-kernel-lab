@@ -266,3 +266,48 @@ RED→GREEN：`tests/test_edge_cases.py::test_softmax_rejects_zero_width_rows` /
 7. 若要 100×：按 4.2-1 做执行器分层，把 block 路径降级为 oracle、新增融合表达式后端；回滚点是 `execute` 的 `strategy` 默认值。
 
 **本轮实际改动（可追溯）**：`src/gkern/compiler/codegen.py`（整批执行器 + 空缓冲区防御）、`src/gkern/gpgpu/warp.py`（报告效率分母）、`src/gkern/ops/__init__.py`（零宽行拒绝）、`tests/test_codegen_batch.py`（新增）、`tests/test_edge_cases.py`（新增）、`README.md` + `docs/jd-mapping.md`（文档数字跟随）、`benchmarks/results/bench.{json,md}`（基准重跑产物）。**未 push。**
+
+---
+
+## 7. 追加复核：0b2a070 仿射快速路径（2026-12-04，按 AGENTS 第二十三条对话维度）
+
+上一节待办第 1 项（给 `load` 加 offset_kind / 连续情形走切片）已落地，故对这**一次改动**
+重跑五问。环境同上：本机 GPU 仍被另一会话占用（未跑真卡基准），所有数字是 CPU 口径。
+
+**Q1 性能 ×100**：不采纳，理由与上次同源但位置变了。上次卡在「IR 逐行解释」的地址算术，
+这次把访存从「花纹下标三趟」换成「零拷贝视图」，实测 `vector_add n=262144` **5.20×**、
+`n=65536` 2.06×、`softmax_rows 64×1024` 1.57×，九行合计 1.11×；但 `vector_add` 在真卡上
+本来就跑到 **98.6% 实测 HBM 带宽**，访存这条路的天花板就在 1.0× 附近——剩下的 100× 只能
+来自 4.2-1 的执行器分层（把 block 路径降级为 oracle），本轮不动。
+
+**Q2 删一半代码**：不采纳，但这次删了 1.4 KB：合并 `_is_dense_block`/`_affine_span` 的同
+一个循环、删掉被放行表取代的死函数 `_affine_candidate`、去掉 8 处多余的引号标注
+（`from __future__ import annotations` 已在）。全仓可删上限仍是 0.5–3.4%，不动。
+
+**Q3 边界与漏洞**（新增测试 `tests/test_affine_fastpath.py`，14 例）：越界整段退回 gather、
+跨步分块不放行、批内基址不首尾相接不放行、mask 未全真时 store 退回、空缓冲区跳过、同一个
+offsets 被 load 与 store 共用时「一处不合格整块不放行」、clone 后侧表随新 id 重建。
+**新发现一个待办**：`_scalar_of` 用 `program.instrs[tid]` 取节点，等于假设「tile id == 列表
+下标」；当前 emit 保证这一点，但不是强约束，将来若出现 id 压缩/移动会静默取错节点。
+**反证**：把连续判据拆掉后「跨步不放行」那条断言确实变红（手跑，9 个 tile 被误放行）。
+
+**Q4 无限时间重审方案**：更彻底的做法是让 IR 直接携带 stepper/block-pointer（Triton 的
+`make_block_ptr`），地址连续性是**构造时**的保证而不是事后推断；本轮选事后推断，唯一理由是
+它不需要改任何 kernel 源码（17 处 `tl.load` 一行未动）。若将来 kernel 数量翻倍，重心应移到
+「IR 自带地址描述」，那时推断层可以整块删掉。
+
+**Q5 顶级工程师打磨**：判据提到循环外（`_fast_tiles`，逐 block 路径也在 `execute` 里建一次）、
+docstring 里的数字全部对齐最终实测、注释写清「跨进程对比会被先跑的那个沾光」这一测量陷阱、
+新增文件 ruff 自检清零（既有文件的 `Dict[...]` 风格不动，避免顺手改邻近）。
+
+**本轮新增待办**
+
+1. `_scalar_of` 的 id→下标假设要落一条断言或改成显式查找（低风险，已记）。
+2. 真卡复测：`device_peak.py` + `gpu_bench.py` 重跑一张干净的算子表（等另一会话退出）。
+3. 若要把 1.11× 的合计再抬一档，下一个目标不是访存而是 `add`/`const` 的逐行解释开销
+   （本轮 profile：`add` 24.5%、`const` 7.5%，加起来比 `load` 还接近天花板）。
+
+**本轮实际改动**：`src/gkern/compiler/ir.py`（`Affine` + 侧表 + clone 走 emit）、
+`src/gkern/compiler/codegen.py`（`_affine_span`/`_fast_tiles`/`_affine_view`/`_affine_load`/
+`_affine_store` + 放行表接线）、`tests/test_affine_fastpath.py`（新增 14 例）、
+`README.md` + `docs/jd-mapping.md`（测试函数数 153→160、用例数 180→194）。**未 push。**
