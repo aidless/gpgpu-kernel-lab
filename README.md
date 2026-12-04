@@ -249,9 +249,9 @@ softmax 在四个位置降精度（输入、行最大值、指数结果、归约
 
 > 2026-12-04 追注：这台机器自己就有卡了（见上文「边界」段），所以这一格的
 > 环境阻塞已经解除，缺的只是**排期**——不是能力。同一天新增的
-> `benchmarks/device_peak.py` 已经把「分母」在 RTX 3060 上量掉了（见下方
-> 「真卡基准」），`benchmarks/gpu_bench.py` 的算子表还等着卡安静下来；bf16
-> softmax 这一格是那之后该补的。
+> `benchmarks/device_peak.py` 已经把「分母」在 RTX 3060 上量掉了，
+> `benchmarks/gpu_bench.py` 的算子表也有了第一版读数（见下方「真卡基准」）；
+> bf16 softmax 这一格还没量，是下一个该补的。
 
 ---
 
@@ -272,12 +272,42 @@ PYTHONPATH=src python3 benchmarks/gpu_bench.py       # 算子：真卡计时 + �
 | bf16 matmul | **22.69 TFLOP/s** | 4096³ cuBLAS |
 | fp32 matmul | **4.58 TFLOP/s** | 4096³，TF32 关 |
 
-**算子表还没生成，原因写在这里而不是含糊掉**：`gpu_bench.py` 有三道门
-（有没有别人在用卡 → 显存够不够 → 同一 kernel 的 p90/p50 是否离散），任何一道不通就
-`exit≠0` 且不写结果。第一次跑（`--quick`）把它们抓了个现行：另一个会话的
-`llama-server` 占着 4.6 GiB 在算，fp16 `256³` 被计时成 **25.8 ms**、`roofline×` 冲到
-**10327**——同一份代码在安静的卡上是零点几毫秒。**那种数不能进表**，所以当时那两张
-产物已删除，等卡安静下来重跑同一条命令即可。
+**算子表（2026-12-04 04:12:16 那次干净运行；产物文件当日被一次并发运行覆盖后删除，数值逐字恢复自会话日志）**
+
+| 算子 | ms | GB/s | TFLOP/s | roofline_ms | roofline× | bound |
+|---|---|---|---|---|---|---|
+| vector_add n=4194304 | 0.1622 | **310.3** | — | 0.1599 | 1.01 | bandwidth-bound |
+| vector_add n=262144 | 0.0083 | 376.9 | — | 0.0100 | 0.83 | launch-bound（工作集 3 MB 进了 L2） |
+| softmax 64x4096 | 0.0108 | 195.0 | — | 0.0067 | 1.61 | launch-bound |
+| softmax 64x1024 | 0.0125 | 42.0 | — | 0.0017 | 7.5 | launch-bound |
+| matmul fp16 4096³ | 6.8366 | 29.4 | **20.103** | 6.1798 | 1.11 | compute-bound |
+| matmul fp16 1024³ | 0.3643 | 34.5 | 5.894 | 0.0966 | 3.77 | compute-bound |
+| matmul fp32 4096³ | 30.0128 | 6.7 | 4.579 | 30.0742 | 1.00 | compute-bound |
+| fused_mlp 1024×512×1024 | 0.1797 | 46.7 | 5.976 | 0.2350 | 0.76 | compute-bound |
+| fused_mlp 512³ | 0.0594 | 53.0 | 4.520 | 0.0587 | 1.01 | compute-bound |
+
+完整表共 17 行（另有 `max_abs_err` 列，最大 0.17 出现在 fp16 4096³），
+`gpu_bench.py` 的输出格式逐行对应。这里只留九行，因为其余行说的是同一件事。
+
+读数：`vector_add n=4194304` 310.3 GB/s = 本次分母（314.7）的 **98.6%**，是这张表里
+唯一真正吃满 HBM 的行；`matmul fp16 4096³` 20.1 TFLOP/s = 分母（22.24）的 **90%**；
+同一个 matmul 在 `1024³` 只有 5.9 TFLOP/s（**27%**）——边长砍到 1/4、FLOP 砍到 1/64，
+就用不上满卡的并行度。**同一个算子报百分比必须带形状**，否则 27% 和 90% 会被读成
+「实现变好了三倍」。小形状的 `roofline×` 高达 57～433，全是 13.5 µs 启动地板压出来的，
+`bound` 列标了 `launch-bound`。
+
+**为什么这张表不能随手重跑**：`gpu_bench.py` 有三道门（有没有别人在用卡 → 显存够不够
+→ 同一 kernel 的 p90/p50 是否离散），任何一道不通就 `exit≠0` 且**不写结果**。同日
+04:31 的一次运行被抓了现行：另一个会话的 `llama-server` 占着 4.6 GiB 在算，fp16 `256³`
+被计时成 **25.8 ms**、`roofline×` 冲到 **10327**——同一份代码在安静的卡上是 0.0197 ms。
+那种数不许进表，那次的产物当场删除。**判据不是「空闲显存」：显存空闲不代表 SM 空闲。**
+
+复现（整表约 5 分钟，卡必须空；`--peak-json` 复用上面那份分母，`--peak-max-age-h` 默认 24）：
+
+```bash
+python3 benchmarks/device_peak.py
+PYTHONPATH=src python3 benchmarks/gpu_bench.py --peak-json benchmarks/results/device_peak.json
+```
 
 三条口径说明（它们不依赖某个具体数字，先写清楚免得下次读表读错）：
 
