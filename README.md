@@ -47,9 +47,9 @@ cuBLAS 1024³ matmul 结果有限）。唯一仍然缺的是 **CUDA 工具链**�
 - 代价模型给的是**理论下界**，不含 cache 命中、发射开销、bank 冲突的真实代价；
 - numpy 执行器的墙钟是「真的算了」，但它逐 block 走 Python 循环，
   **比模型预测慢 2–3 个数量级是正常的**，不能当性能读数；
-- 真卡上的 Triton 测量**可以做**了，但只在本机 RTX 3060 Laptop（6 GB 显存、
-  80 W 功耗上限）的规模内有效：显存余量约 5.6 GB，跑不了 7B 级模型；
-  且本机同时是桌面机，跑重活要守资源红线（CPU/内存/GPU 各留 ≥5%）。
+- 真卡数字现在有了，但只在本机 RTX 3060 Laptop（6 GB 显存、80 W 功耗上限）的规模内有效：
+  显存余量约 5.6 GB，跑不了 7B 级模型；且本机同时是桌面机，跑重活要守资源红线
+  （CPU/内存/GPU 各留 ≥5%）。实测口径与结果见下方「真卡基准」一节。
 - `explain()` 有一个已知局限：同一个原函数分别编译成 static 与 dynamic 两个包装时，
   Dynamo 的 cache entry 是共享的，两个包装会被归到同一份结论（实测两者都返回
   `只支持静态形状…s77`）。不同函数、以及同一包装的重编译都能正确区分。
@@ -61,14 +61,14 @@ cuBLAS 1024³ matmul 结果有限）。唯一仍然缺的是 **CUDA 工具链**�
 ```bash
 cd gpgpu-kernel-lab
 # 方式 A（推荐，避免 PEP 668 externally-managed 报错）：源码直跑，不安装
-PYTHONPATH=src python3 -m pytest            # 154 个用例通过（含 C++ 扩展；未构建扩展时 132 passed + 1 模块级 skip）
+PYTHONPATH=src python3 -m pytest            # 163 个用例通过（含 C++ 扩展；未构建扩展时 141 passed + 1 模块级 skip）
 PYTHONPATH=src python3 examples/quickstart.py
 PYTHONPATH=src python3 benchmarks/run_benchmarks.py
 
 # 方式 B（正常 venv 内）：editable 安装后直接 pytest
 python3 -m venv .venv && source .venv/bin/activate
 pip install -e ".[dev]"                       # numpy + torch + pytest（可再加 pybind11）
-pytest                                        # 同上 154 个用例
+pytest                                        # 同上 163 个用例
 ```
 
 2026-11-01 实测：宿主机是 PEP 668 externally-managed（`pip install -e .` 被拒），
@@ -247,6 +247,53 @@ softmax 在四个位置降精度（输入、行最大值、指数结果、归约
 已提交、可直接跑，缺口与补齐命令写在 `docs/cloud-reconciliation.md` 最后一节——
 不写「应该差不多」这种话。
 
+> 2026-12-04 追注：这台机器自己就有卡了（见上文「边界」段），所以这一格的
+> 环境阻塞已经解除，缺的只是**排期**——不是能力。同一天新增的
+> `benchmarks/device_peak.py` 已经把「分母」在 RTX 3060 上量掉了（见下方
+> 「真卡基准」），`benchmarks/gpu_bench.py` 的算子表还等着卡安静下来；bf16
+> softmax 这一格是那之后该补的。
+
+---
+
+**真卡基准：先把分母量出来，再报百分比（RTX 3060 Laptop，2026-12-04）**
+
+```bash
+python3 benchmarks/device_peak.py                    # 分母：HBM 带宽 / fp16·bf16·fp32 算力
+PYTHONPATH=src python3 benchmarks/gpu_bench.py       # 算子：真卡计时 + 占实测峰值的百分比
+```
+
+分母（CUDA events；带宽扫 64/256/512/1024 MiB 取最大）已落盘在
+`benchmarks/results/device_peak.json`（`measured_at_unix` 1796386062）：
+
+| 项 | 实测 | 口径 |
+|---|---|---|
+| HBM 带宽 | **314.5 GB/s** | `copy_` 多尺寸取最大，2×字节/时间 |
+| fp16 matmul | **22.58 TFLOP/s** | 4096³ cuBLAS |
+| bf16 matmul | **22.69 TFLOP/s** | 4096³ cuBLAS |
+| fp32 matmul | **4.58 TFLOP/s** | 4096³，TF32 关 |
+
+**算子表还没生成，原因写在这里而不是含糊掉**：`gpu_bench.py` 有三道门
+（有没有别人在用卡 → 显存够不够 → 同一 kernel 的 p90/p50 是否离散），任何一道不通就
+`exit≠0` 且不写结果。第一次跑（`--quick`）把它们抓了个现行：另一个会话的
+`llama-server` 占着 4.6 GiB 在算，fp16 `256³` 被计时成 **25.8 ms**、`roofline×` 冲到
+**10327**——同一份代码在安静的卡上是零点几毫秒。**那种数不能进表**，所以当时那两张
+产物已删除，等卡安静下来重跑同一条命令即可。
+
+三条口径说明（它们不依赖某个具体数字，先写清楚免得下次读表读错）：
+
+1. **启动地板必须单独量**：64 元素的 `add` 要十几微秒，小形状的 `GB/s` 是它压出来的
+   假带宽，不是 HBM 的功劳。表里 `bound` 列标 `launch-bound` 就是干这个的。
+2. **工作集装进 L2 时 `GB/s` 可以超过 HBM 峰值**——那不是超频，是没在测 HBM，
+   所以 `bound` 列还会标 `cache-resident`。
+3. **`roofline×` 略小于 1 是可能的**：分母是持续负载下量的峰值，短 kernel 跑在 boost
+   时钟上；笔记本 80 W 功耗墙下，这中间的差就是被功耗吃掉的频率。
+
+顺带查出一处口径约定：`gkern` 的代价模型把 `C += A@B` 记成「乘法 2 + 累加 1」= 每 MAC
+3 个 FLOP，而 torch/cuBLAS 惯例是 FMA 记 2 个。证据是 64³、bk=16 时模型恰为
+`524288 × 33/32`，bk=32 时 `× 65/64`——比值只跟随 bk，正是「每步多一次累加」的指纹。
+`benchmarks/gpu_bench.py::check_accounting()` 把这条钉成测试断言，免得两张表的 FLOP 口径
+混用（该断言在 CPU 上就能跑，`tests/test_gpu_bench.py` 里）。
+
 ---
 
 **云端实测：T4 上量一次，再回头问模型准不准**
@@ -378,13 +425,13 @@ softmax 在四个位置降精度（输入、行最大值、指数结果、归约
 ## 测试与自检闸
 
 ```bash
-PYTHONPATH=src python3 -m pytest              # 154 passed（含 C++ 扩展；未构建扩展时 132 passed + 1 个模块级 skip）
+PYTHONPATH=src python3 -m pytest              # 163 passed（含 C++ 扩展；未构建扩展时 141 passed + 1 个模块级 skip）
 PYTHONPATH=src python3 scripts/verify_numbers.py            # 重算文档里每个数字
 PYTHONPATH=src python3 scripts/verify_numbers.py --selftest # 证明这个闸会红
 ```
 
-仓库现有 **135 个测试函数**（含 C++ 扩展时 pytest 收集 154 条用例；未构建扩展时
-132 passed + 1 个模块级 skip）。这个「函数个数」被 `verify_numbers.py` 当断言盯着——
+仓库现有 **141 个测试函数**（含 C++ 扩展时 pytest 收集 163 条用例；未构建扩展时
+141 passed + 1 个模块级 skip）。这个「函数个数」被 `verify_numbers.py` 当断言盯着——
 用例数会随可选扩展变，函数个数不会，所以拿它做机器无关的文档闸。
 
 `scripts/verify_numbers.py` 是「文档数字会漂移」这个问题的可执行对策：它把
@@ -531,7 +578,7 @@ SELFTEST: 期望变红；若上面仍全绿则这套题无效
 |---|---|---|
 | 同一 axis 的 expr **和** raises 一起红 | 该模块接口/签名被改（如 `DeviceInfo` 默认参数、`wave_stats` 改名） | 读报错栈定位到 `source` 指的那行，先修实现再决定是否改题 |
 | 只有 expr 红、raises 绿 | 数值漂移，不是签名破坏（典型：`peak_flops` 公式或 `shared_bank_conflicts` 计数口径变了） | 用 `verify_numbers.py` 复算确认新值，改代码或改题**两处同改** |
-| `doc/readme` 红而 expr 全绿 | 文档漂移：代码是对的，README 的数字没跟着改 | 只改 README（本仓历史上漂移过两次：58→68→74→135 个测试函数） |
+| `doc/readme` 红而 expr 全绿 | 文档漂移：代码是对的，README 的数字没跟着改 | 只改 README（本仓历史上漂移过两次：58→68→74→141 个测试函数） |
 
 `make eval` 的两段也是有意的：题库红说明「判据本身站不住」，pytest 红说明「实现坏了」。
 两者同时红时先看 pytest——实现坏了，题库红只是它的回声。

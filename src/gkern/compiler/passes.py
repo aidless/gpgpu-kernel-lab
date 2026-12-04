@@ -13,7 +13,8 @@
 2. **分块自动调优**（:func:`autotune`）
    BLOCK 太小 → 事务不合并、warp 利用率低；太大 → 寄存器压力、尾部浪费。
    调优器枚举候选配置，逐个追踪成 IR，用代价模型挑 ``predicted_ms`` 最小的那个。
-   真实 Triton 的 autotune 靠实测；这里没有 GPU，所以用模型——但模型与设备
+   真实 Triton 的 autotune 靠实测；本仓库的 autotune 走代价模型——这是有意为之：
+   它要能在**没有 GPU 的机器上**给出与设备无关的推荐值。模型与设备
    模拟器的一致性有测试兜底（见 tests/test_compiler.py 与 tests/test_gpgpu_model.py）。
 """
 
