@@ -26,15 +26,30 @@
 | 用 `torch.library` + `torch.compile` 后端做的框架适配样例 | 一个生产可用的 PyTorch 后端 |
 | 六个算子（vector_add / scale_gelu / softmax / layernorm / matmul / fused_mlp）与 numpy 逐元素对拍 | 一份性能 benchmark 报告 |
 
-**边界（必须说清楚）**：本机没有 GPU（`nvidia-smi` / `nvcc` 均不存在，
-`torch.cuda.is_available() == False`），Triton 3.8 装了但没有 CPU driver
-（最小 kernel 直接报 `RuntimeError: 0 active drivers`）。所以：
+**边界（必须说清楚）**：**本机有 GPU**（2026-12-04 复测：`nvidia-smi` 在
+`/usr/bin/nvidia-smi`，`NVIDIA GeForce RTX 3060 Laptop GPU`，6144 MiB，驱动
+595.99.02 / CUDA 13.2，compute capability 8.6；`torch 2.14.1+cu130` 的
+`torch.cuda.is_available() == True`；Triton 3.8.0 能在卡上编译并执行 kernel——
+vector-add 对拍 `max_err = 0.0`，512×1024 行 softmax 对拍 `max_err = 7.45e-09`，
+cuBLAS 1024³ matmul 结果有限）。唯一仍然缺的是 **CUDA 工具链**：`nvcc` 不存在、
+没有 `/usr/local/cuda`，所以 `.cu` 编译路径跑不了，只能走 Triton 的运行时编译。
 
-- 设备模型里的 TFLOPS / 带宽是**假设机**（`DeviceInfo` 默认参数）算出的解析值，
-  **不是真卡实测**；
+> 上一版这里写的是「本机没有 GPU（`nvidia-smi`/`nvcc` 均不存在，
+> `torch.cuda.is_available() == False`），Triton 报 `0 active drivers`」——
+> 那是 2026-11 之前的环境快照，驱动装好后整段已失效，2026-12-04 复测后改正。
+> **任何「本机没有 X」的能力断言都必须带日期，且用前现测**：这台机器的
+> 驱动/Toolkit 是会被改的，README 里的否定结论不能当证据引用。
+
+因此本仓库的定位仍然是 CPU 教学模型，但「真卡实测」不再被环境阻断，而是**受显存约束**：
+
+- 设备模型里的 TFLOPS / 带宽默认仍是**假设机**（`DeviceInfo` 默认参数）算出的解析值，
+  **不是真卡实测**；要真卡数字就得自己传实测的 `DeviceInfo`；
 - 代价模型给的是**理论下界**，不含 cache 命中、发射开销、bank 冲突的真实代价；
 - numpy 执行器的墙钟是「真的算了」，但它逐 block 走 Python 循环，
   **比模型预测慢 2–3 个数量级是正常的**，不能当性能读数；
+- 真卡上的 Triton 测量**可以做**了，但只在本机 RTX 3060 Laptop（6 GB 显存、
+  80 W 功耗上限）的规模内有效：显存余量约 5.6 GB，跑不了 7B 级模型；
+  且本机同时是桌面机，跑重活要守资源红线（CPU/内存/GPU 各留 ≥5%）。
 - `explain()` 有一个已知局限：同一个原函数分别编译成 static 与 dynamic 两个包装时，
   Dynamo 的 cache entry 是共享的，两个包装会被归到同一份结论（实测两者都返回
   `只支持静态形状…s77`）。不同函数、以及同一包装的重编译都能正确区分。

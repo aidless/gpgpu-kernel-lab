@@ -86,7 +86,7 @@ CUDA 侧对照：attention 本体同样是一个 op，KV 写入是**独立 kerne
 2. `inner_precise=1` 时 op 内部用什么累加精度——源码只传整数 `1`（`vllm-project/vllm-ascend/vllm_ascend/attention/attention_v1.py:683`），语义在 CANN 文档里，本地无该文档，未验证。
 3. `vllm-project/vllm-ascend/vllm_ascend/attention/mla_v1.py:2987` 的 `npu_fused_infer_attention_score_v2(q_nope, k_nope, k_nope, ...)`：第二个与第三个实参都是 `k_nope`。同文件 2516-2517 行注释提到 PROLOG_V3 返回的是 MLAPO-absorbed query，MLA absorb 形式下 V 就是 latent，所以这可能是刻意写法；但仓库里没找到直接说明「decode 路径 V 位传 k_nope」的注释，**未验证是否刻意**。
 4. `Ascend/pytorch` 的 `main` 分支对 `torch_npu/csrc/core/npu/NPUStream.cpp` 等文件返回 **404**，只有 `master` 与 `v2.1.0` 可达。本笔记行号基于 `master`，与 `v2.1.0` 的差异未验证。
-5. workspace 的实际字节数（`get_max_workspace` 返回值）需要真卡；本机无 GPU/NPU，未取到，因此**不写任何数值**。
+5. workspace 的实际字节数（`get_max_workspace` 返回值）需要真卡；本机只有一块 NVIDIA RTX 3060 Laptop（compute capability 8.6），**没有 Ascend NPU**，所以这项在本机永远取不到，未验证，因此**不写任何数值**。
 6. `kStreamsPerPoolBits = 5`（`Ascend/pytorch/torch_npu/csrc/core/npu/NPUStream.cpp:57`）与同文件 126-146 行 `GetStreamsPerDevice() == 8` 分支的关系：8 是另一种每设备 stream 配置，改 `StreamsPerPoolBits` 的完整分支我没读全，未验证。
 
 ## 6. 与本仓库建模假设的对应关系

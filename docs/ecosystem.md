@@ -132,11 +132,11 @@
 
 ### E.1 两条先立好的口径（写任务卡前必须钉死）
 
-**口径 1：CPU 教学模型不许宣称 GFLOPS 实绩。** `gkern` 是纯 CPU 的解析/模拟模型（`src/gkern/compiler/costmodel.py` 用 `DeviceInfo` 的 SM 数 × FP32 核 × 2 × 频率算 `peak_flops_tflops`，默认 `generic-domestic-gpgpu` 得 26.2144 TFLOPS；带宽 102.4 GB/s、roofline 交叉点 256.0 FLOP/B 全是**假设参数**，不是真卡）。本机实测：无 `nvidia-smi`、无 `nvcc`，`torch 2.14.1+cu130` 但 `torch.cuda.is_available()=False`，`triton 3.8.0` 无 GPU driver（报 `0 active drivers`）。所以：
+**口径 1：CPU 教学模型不许宣称 GFLOPS 实绩。** `gkern` 是纯 CPU 的解析/模拟模型（`src/gkern/compiler/costmodel.py` 用 `DeviceInfo` 的 SM 数 × FP32 核 × 2 × 频率算 `peak_flops_tflops`，默认 `generic-domestic-gpgpu` 得 26.2144 TFLOPS；带宽 102.4 GB/s、roofline 交叉点 256.0 FLOP/B 全是**假设参数**，不是真卡）。本机实测（2026-12-04 复测，**推翻 2026-11 的旧结论**）：`nvidia-smi` 存在，GPU 为 `NVIDIA GeForce RTX 3060 Laptop GPU`（6144 MiB、驱动 595.99.02 / CUDA 13.2、compute capability 8.6），`torch 2.14.1+cu130` 的 `torch.cuda.is_available()=True`，`triton 3.8.0` 能编译并执行 kernel（vector-add 对拍 `max_err=0.0`；512×1024 行 softmax 对拍 `max_err=7.45e-09`；cuBLAS 1024³ matmul 结果有限）；仍然缺的只有 CUDA 工具链——`nvcc` 不存在、无 `/usr/local/cuda`。所以：
 
 - 允许说：「模型预测 X 微秒」「算术强度 Y FLOP/B」「受限类型 memory」「访存事务数 / 合并效率 / bank 冲突度」。
-- **禁止**说：「优化后达到 N GFLOPS」「比 baseline 快 N 倍」「实测吞吐」——除非该数字来自云 GPU 上的真实 Triton/CUDA 运行。
-- 真实 GPU 数字一律放云上跑并贴原始输出：Kaggle GPU 通道可用，`kaggle quota` 实测 2026-10-31 剩 **8.43 h（30 h/周配额，2026-11-07 刷新）**，CPU 侧只做编排与解析。
+- **禁止**说：「优化后达到 N GFLOPS」「比 baseline 快 N 倍」「实测吞吐」——除非该数字来自真实 Triton/CUDA 运行（本机 RTX 3060 Laptop 或云 GPU 均可），且贴原始输出与 shape/dtype。
+- 真实 GPU 数字的跑分位置：**小规模实验本机可跑**（RTX 3060 Laptop，6 GB 显存；2026-12-04 复测 Triton 可用），超出显存或需要更长计时的实验再上云（Kaggle GPU 通道可用，`kaggle quota` 实测 2026-10-31 剩 **8.43 h／30 h 周配额**，2026-11-07 刷新）。两种情况都必须贴原始输出；CPU 侧只做编排与解析。
 
 **口径 2：`torch.compile` backend ≠ PrivateUse1 设备后端。** `src/gkern/torch_ext/backend.py` 里的 `gkern_backend(gm, example_inputs)` 经 `torch._dynamo.register_backend(name="gkern", ...)` 注册，它是 **Dynamo 的图编译器后端**：吃一个 `fx.GraphModule`、吐一个 callable，算子仍然落在 CPU 上执行，靠 `fx_lower.try_lower` 把纯逐元素图换成融合实现、不支持就回退 eager。它**没有**注册任何新设备。注册一个 `PrivateUse1` 设备后端是另一套 API（`torch.utils.backend_registration.rename_privateuse1_backend` + `generate_methods_for_privateuse1_backend`，本机 torch 2.14.1 实测就暴露这两个），需要你自己提供 allocator / stream / event / 生成器，让 `torch.empty(..., device="gkern")` 真能跑。两者互不替代：
 
