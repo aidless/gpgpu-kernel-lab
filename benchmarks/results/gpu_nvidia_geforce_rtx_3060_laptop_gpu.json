@@ -1,0 +1,221 @@
+{
+  "denominator": {
+    "source": "file",
+    "path": "benchmarks/results/device_peak.json",
+    "measured_at_unix": 1796397638,
+    "method": {
+      "bandwidth_gbps": "torch Tensor.copy_ on fp32 buffers, sweep 64/256/512/1024 MiB, take max of 2*bytes/elapsed, CUDA events",
+      "fp16_tflops": "cuBLAS matmul 4096x4096x4096 fp16, 2*n^3/elapsed, CUDA events",
+      "fp32_tflops": "cuBLAS matmul 4096x4096x4096 fp32 (TF32 off), 2*n^3/elapsed, CUDA events",
+      "clock_state": "nvidia-smi sampled BEFORE and AFTER the load; the SM clock rises under load, so neither endpoint is the in-run clock"
+    }
+  },
+  "device_peak": {
+    "device": "NVIDIA GeForce RTX 3060 Laptop GPU",
+    "compute_capability": "8.6",
+    "total_memory_mib": 5806,
+    "torch_version": "2.14.1+cu130",
+    "measured_at_unix": 1796397638,
+    "method": {
+      "bandwidth_gbps": "torch Tensor.copy_ on fp32 buffers, sweep 64/256/512/1024 MiB, take max of 2*bytes/elapsed, CUDA events",
+      "fp16_tflops": "cuBLAS matmul 4096x4096x4096 fp16, 2*n^3/elapsed, CUDA events",
+      "fp32_tflops": "cuBLAS matmul 4096x4096x4096 fp32 (TF32 off), 2*n^3/elapsed, CUDA events",
+      "clock_state": "nvidia-smi sampled BEFORE and AFTER the load; the SM clock rises under load, so neither endpoint is the in-run clock"
+    },
+    "clock_state_before": {
+      "sm_clock_mhz": 210,
+      "mem_clock_mhz": 405,
+      "power_w": 14.32,
+      "temperature_c": 52
+    },
+    "bandwidth_gbps": 314.8,
+    "fp16_tflops": 22.69,
+    "bf16_tflops": 22.54,
+    "fp32_tflops": 4.59,
+    "clock_state_after": {
+      "sm_clock_mhz": 960,
+      "mem_clock_mhz": 7001,
+      "power_w": 73.22,
+      "temperature_c": 60
+    }
+  },
+  "warmup": {
+    "seconds": 1.537,
+    "matmuls": 1405,
+    "sm_clock_before_mhz": 1425.0,
+    "sm_clock_after_mhz": 1245.0
+  },
+  "launch_floor_ms": 0.011468800157308579,
+  "rows": [
+    {
+      "kernel": "vector_add n=4096",
+      "ms": 0.0078,
+      "GB/s": 6.3,
+      "TFLOP/s": 0.0,
+      "roofline_ms": 0.0002,
+      "roofline_x": 49.84,
+      "bound": "launch-bound",
+      "max_abs_err": 0.0
+    },
+    {
+      "kernel": "vector_add n=65536",
+      "ms": 0.0076,
+      "GB/s": 103.1,
+      "TFLOP/s": 0.0,
+      "roofline_ms": 0.0025,
+      "roofline_x": 3.05,
+      "bound": "launch-bound",
+      "max_abs_err": 0.0
+    },
+    {
+      "kernel": "vector_add n=262144",
+      "ms": 0.0082,
+      "GB/s": 381.6,
+      "TFLOP/s": 0.0,
+      "roofline_ms": 0.01,
+      "roofline_x": 0.82,
+      "bound": "launch-bound",
+      "max_abs_err": 0.0
+    },
+    {
+      "kernel": "vector_add n=4194304",
+      "ms": 0.1619,
+      "GB/s": 310.8,
+      "TFLOP/s": 0.0,
+      "roofline_ms": 0.1599,
+      "roofline_x": 1.01,
+      "bound": "bandwidth-bound",
+      "max_abs_err": 0.0
+    },
+    {
+      "kernel": "softmax 64x64",
+      "ms": 0.0089,
+      "GB/s": 3.7,
+      "TFLOP/s": 0.0,
+      "roofline_ms": 0.0001,
+      "roofline_x": 85.09,
+      "bound": "launch-bound",
+      "max_abs_err": 0.0
+    },
+    {
+      "kernel": "softmax 64x256",
+      "ms": 0.0084,
+      "GB/s": 15.5,
+      "TFLOP/s": 0.0,
+      "roofline_ms": 0.0004,
+      "roofline_x": 20.29,
+      "bound": "launch-bound",
+      "max_abs_err": 0.0
+    },
+    {
+      "kernel": "softmax 64x1024",
+      "ms": 0.0086,
+      "GB/s": 61.3,
+      "TFLOP/s": 0.0,
+      "roofline_ms": 0.0017,
+      "roofline_x": 5.13,
+      "bound": "launch-bound",
+      "max_abs_err": 0.0
+    },
+    {
+      "kernel": "softmax 64x4096",
+      "ms": 0.0089,
+      "GB/s": 236.8,
+      "TFLOP/s": 0.0,
+      "roofline_ms": 0.0067,
+      "roofline_x": 1.33,
+      "bound": "launch-bound",
+      "max_abs_err": 0.0
+    },
+    {
+      "kernel": "matmul fp32 256x256x256",
+      "ms": 0.0193,
+      "GB/s": 40.9,
+      "TFLOP/s": 1.743,
+      "roofline_ms": 0.0073,
+      "roofline_x": 2.63,
+      "bound": "launch-bound",
+      "max_abs_err": 1.53e-05
+    },
+    {
+      "kernel": "matmul fp16 256x256x256",
+      "ms": 0.0188,
+      "GB/s": 41.7,
+      "TFLOP/s": 1.781,
+      "roofline_ms": 0.0025,
+      "roofline_x": 7.54,
+      "bound": "launch-bound",
+      "max_abs_err": 0.0257
+    },
+    {
+      "kernel": "matmul fp32 1024x1024x1024",
+      "ms": 0.3017,
+      "GB/s": 41.7,
+      "TFLOP/s": 7.119,
+      "roofline_ms": 0.4679,
+      "roofline_x": 0.64,
+      "bound": "compute-bound",
+      "max_abs_err": 6.1e-05
+    },
+    {
+      "kernel": "matmul fp16 1024x1024x1024",
+      "ms": 0.1892,
+      "GB/s": 66.5,
+      "TFLOP/s": 11.348,
+      "roofline_ms": 0.0946,
+      "roofline_x": 2.0,
+      "bound": "compute-bound",
+      "max_abs_err": 0.0724
+    },
+    {
+      "kernel": "matmul fp32 4096x4096x4096",
+      "ms": 29.2438,
+      "GB/s": 6.9,
+      "TFLOP/s": 4.7,
+      "roofline_ms": 29.9431,
+      "roofline_x": 0.98,
+      "bound": "compute-bound",
+      "max_abs_err": 0.00032
+    },
+    {
+      "kernel": "matmul fp16 4096x4096x4096",
+      "ms": 5.9542,
+      "GB/s": 33.8,
+      "TFLOP/s": 23.083,
+      "roofline_ms": 6.0572,
+      "roofline_x": 0.98,
+      "bound": "compute-bound",
+      "max_abs_err": 0.167
+    },
+    {
+      "kernel": "fused_mlp 64x32x48",
+      "ms": 0.0321,
+      "GB/s": 0.8,
+      "TFLOP/s": 0.006,
+      "roofline_ms": 0.0001,
+      "roofline_x": 376.86,
+      "bound": "launch-bound",
+      "max_abs_err": 2.86e-06
+    },
+    {
+      "kernel": "fused_mlp 512x512x512",
+      "ms": 0.0665,
+      "GB/s": 47.4,
+      "TFLOP/s": 4.039,
+      "roofline_ms": 0.0585,
+      "roofline_x": 1.14,
+      "bound": "compute-bound",
+      "max_abs_err": 3.81e-05
+    },
+    {
+      "kernel": "fused_mlp 1024x512x1024",
+      "ms": 0.2028,
+      "GB/s": 41.4,
+      "TFLOP/s": 5.296,
+      "roofline_ms": 0.2339,
+      "roofline_x": 0.87,
+      "bound": "compute-bound",
+      "max_abs_err": 6.87e-05
+    }
+  ]
+}

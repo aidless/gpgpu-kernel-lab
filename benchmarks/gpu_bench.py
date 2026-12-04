@@ -41,8 +41,10 @@ import os
 import pathlib
 import re
 import statistics
+import subprocess
 import sys
 import time
+from typing import Optional
 
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -153,6 +155,45 @@ def time_cuda(fn, iters: int = 20, warmup: int = 5) -> float:
     e.record()
     torch.cuda.synchronize()
     return s.elapsed_time(e) / iters
+
+
+def sm_clock_mhz() -> Optional[float]:
+    """当前 SM 时钟（MHz）；读不到返回 None（不让它把整轮测量拖红）。"""
+    try:
+        out = subprocess.run(
+            ["nvidia-smi", "--query-gpu=clocks.sm,power.draw", "--format=csv,noheader,nounits"],
+            capture_output=True, text=True, timeout=5, check=True,
+        ).stdout.strip().splitlines()[0]
+        return float(out.split(",")[0])
+    except (OSError, ValueError, IndexError, subprocess.SubprocessError):
+        return None
+
+
+def warm_up(dev, seconds: float = 0.6) -> dict:
+    """把时钟从空载档烧到稳定档，再开始计时。
+
+    为什么必须有这一步：本机 SM 时钟空载能掉到 210 MHz、满载才 1425 MHz
+    （2026-12-04 `nvidia-smi` 实测）。预热之前测，头几个用例整段落在爬升期——
+    当时 `vector_add n=4096`（16 KiB）量出 0.0111 ms，比 `n=262144`（1 MiB）的
+    0.0099 ms 还慢，小用例反而更慢就是这个原因，整张表因此不可用。
+
+    返回预热前后时钟与耗时，写进 JSON 留痕：读的人要能判断「这张表是在哪个时钟档上量的」。
+    """
+    import time as _time
+    import torch
+
+    before = sm_clock_mhz()
+    a = torch.randn(2048, 2048, device=dev, dtype=torch.float16)
+    b = torch.randn(2048, 2048, device=dev, dtype=torch.float16)
+    t0 = _time.perf_counter()
+    n = 0
+    while _time.perf_counter() - t0 < seconds:
+        torch.mm(a, b)
+        n += 1
+    torch.cuda.synchronize()
+    elapsed_ms = (_time.perf_counter() - t0) * 1e3
+    return {"seconds": round(elapsed_ms / 1e3, 3), "matmuls": n,
+            "sm_clock_before_mhz": before, "sm_clock_after_mhz": sm_clock_mhz()}
 
 
 def foreign_compute_apps(own_pid: int) -> list[tuple[int, str]]:
@@ -318,6 +359,14 @@ def main() -> int:
     check_accounting()
     print("口径校验通过：本文件的字节/FLOP 解析式 == gkern 代价模型", file=sys.stderr)
 
+    # 预热必须在第一次计时之前：否则头几个用例量的是时钟爬升，不是算子
+    warm = warm_up(torch.device("cuda"))
+    print(
+        f"预热 {warm['seconds'] * 1e3:.0f} ms（{warm['matmuls']} 次 2048³ fp16 matmul），"
+        f"SM 时钟 {warm['sm_clock_before_mhz']} → {warm['sm_clock_after_mhz']} MHz",
+        file=sys.stderr,
+    )
+
     if args.peak_json is not None:
         peak = load_peak(args.peak_json, torch.cuda.get_device_name(0), args.peak_max_age_h)
         denom = {"source": "file", "path": str(args.peak_json)}
@@ -413,7 +462,8 @@ def main() -> int:
 
     # ---- 输出 ----
     dev_slug = re.sub(r"[^a-z0-9]+", "_", peak["device"].lower()).strip("_")
-    result = {"denominator": denom, "device_peak": peak, "rows": rows}
+    result = {"denominator": denom, "device_peak": peak, "warmup": warm,
+              "launch_floor_ms": launch_floor_ms, "rows": rows}
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     (OUT_DIR / f"gpu_{dev_slug}.json").write_text(
         json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
@@ -431,6 +481,8 @@ def main() -> int:
         (
             f"分母现量（{peak['measured_at_unix']}）：HBM **{peak['bandwidth_gbps']} GB/s**、"
             f"fp16 **{peak['fp16_tflops']} TFLOP/s**、fp32 **{peak['fp32_tflops']} TFLOP/s**；"
+            f"预热 {warm['seconds'] * 1e3:.0f} ms（SM 时钟 "
+            f"{warm['sm_clock_before_mhz']}→{warm['sm_clock_after_mhz']} MHz）之后测；"
             f"启动地板 **{launch_floor_ms * 1e3:.1f} µs**、L2 **{l2_kb:.0f} KiB**。"
         ),
         "",

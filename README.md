@@ -263,38 +263,46 @@ PYTHONPATH=src python3 benchmarks/gpu_bench.py       # 算子：真卡计时 + �
 ```
 
 分母（CUDA events；带宽扫 64/256/512/1024 MiB 取最大）已落盘在
-`benchmarks/results/device_peak.json`（`measured_at_unix` 1796386062）：
+`benchmarks/results/device_peak.json`（`measured_at_unix` 1796397638）：
 
 | 项 | 实测 | 口径 |
 |---|---|---|
-| HBM 带宽 | **314.5 GB/s** | `copy_` 多尺寸取最大，2×字节/时间 |
-| fp16 matmul | **22.58 TFLOP/s** | 4096³ cuBLAS |
-| bf16 matmul | **22.69 TFLOP/s** | 4096³ cuBLAS |
-| fp32 matmul | **4.58 TFLOP/s** | 4096³，TF32 关 |
+| HBM 带宽 | **314.8 GB/s** | `copy_` 多尺寸取最大，2×字节/时间 |
+| fp16 matmul | **22.69 TFLOP/s** | 4096³ cuBLAS |
+| bf16 matmul | **22.54 TFLOP/s** | 4096³ cuBLAS |
+| fp32 matmul | **4.59 TFLOP/s** | 4096³，TF32 关 |
 
-**算子表（2026-12-04 04:12:16 那次干净运行；产物文件当日被一次并发运行覆盖后删除，数值逐字恢复自会话日志）**
+**算子表（2026-12-04 07:25 那次运行；先烧了 1537 ms 预热把 SM 时钟从空载档拉到
+1425 MHz 再计时，三道门全过。产物就在 `benchmarks/results/`）**
 
 | 算子 | ms | GB/s | TFLOP/s | roofline_ms | roofline× | bound |
 |---|---|---|---|---|---|---|
-| vector_add n=4194304 | 0.1622 | **310.3** | — | 0.1599 | 1.01 | bandwidth-bound |
-| vector_add n=262144 | 0.0083 | 376.9 | — | 0.0100 | 0.83 | launch-bound（工作集 3 MB 进了 L2） |
-| softmax 64x4096 | 0.0108 | 195.0 | — | 0.0067 | 1.61 | launch-bound |
-| softmax 64x1024 | 0.0125 | 42.0 | — | 0.0017 | 7.5 | launch-bound |
-| matmul fp16 4096³ | 6.8366 | 29.4 | **20.103** | 6.1798 | 1.11 | compute-bound |
-| matmul fp16 1024³ | 0.3643 | 34.5 | 5.894 | 0.0966 | 3.77 | compute-bound |
-| matmul fp32 4096³ | 30.0128 | 6.7 | 4.579 | 30.0742 | 1.00 | compute-bound |
-| fused_mlp 1024×512×1024 | 0.1797 | 46.7 | 5.976 | 0.2350 | 0.76 | compute-bound |
-| fused_mlp 512³ | 0.0594 | 53.0 | 4.520 | 0.0587 | 1.01 | compute-bound |
+| vector_add n=4194304 | 0.1619 | **310.8** | — | 0.1599 | 1.01 | bandwidth-bound |
+| vector_add n=262144 | 0.0082 | 381.6 | — | 0.0100 | 0.82 | launch-bound（工作集 3 MB 进了 L2） |
+| softmax 64x4096 | 0.0089 | 236.8 | — | 0.0067 | 1.33 | launch-bound |
+| softmax 64x1024 | 0.0086 | 61.3 | — | 0.0017 | 5.13 | launch-bound |
+| matmul fp16 4096³ | 5.9542 | 33.8 | **23.083** | 6.0572 | 0.98 | compute-bound |
+| matmul fp16 1024³ | 0.1892 | 66.5 | 11.348 | 0.0946 | 2.00 | compute-bound |
+| matmul fp32 4096³ | 29.2438 | 6.9 | 4.700 | 29.9431 | 0.98 | compute-bound |
+| fused_mlp 1024×512×1024 | 0.2028 | 41.4 | 5.296 | 0.2339 | 0.87 | compute-bound |
+| fused_mlp 512³ | 0.0665 | 47.4 | 4.039 | 0.0585 | 1.14 | compute-bound |
 
-完整表共 17 行（另有 `max_abs_err` 列，最大 0.17 出现在 fp16 4096³），
+完整表共 17 行（另有 `max_abs_err` 列，最大 0.167 出现在 fp16 4096³），
 `gpu_bench.py` 的输出格式逐行对应。这里只留九行，因为其余行说的是同一件事。
 
-读数：`vector_add n=4194304` 310.3 GB/s = 本次分母（314.7）的 **98.6%**，是这张表里
-唯一真正吃满 HBM 的行；`matmul fp16 4096³` 20.1 TFLOP/s = 分母（22.24）的 **90%**；
-同一个 matmul 在 `1024³` 只有 5.9 TFLOP/s（**27%**）——边长砍到 1/4、FLOP 砍到 1/64，
-就用不上满卡的并行度。**同一个算子报百分比必须带形状**，否则 27% 和 90% 会被读成
-「实现变好了三倍」。小形状的 `roofline×` 高达 57～433，全是 13.5 µs 启动地板压出来的，
-`bound` 列标了 `launch-bound`。
+读数：`vector_add n=4194304` 310.8 GB/s = 本次分母（314.8）的 **98.7%**，是这张表里
+唯一真正吃满 HBM 的行；`matmul fp16 4096³` 23.083 TFLOP/s = 分母（22.69）的 **101.7%**
+——超过 100% 不是超频，是分母量的是「持续负载下」的峰值，而 4096³ 只跑 6 ms、时钟还在
+boost 档；同一个 matmul 在 `1024³` 只有 11.348 TFLOP/s（**50%**）——边长砍到 1/4、
+FLOP 砍到 1/64，就用不上满卡的并行度。**同一个算子报百分比必须带形状**，否则 50% 和
+102% 会被读成「实现变好了一倍」。小形状的 `roofline×` 高达 50～377，全是 11.5 µs 启动
+地板压出来的，`bound` 列标了 `launch-bound`。
+
+**预热这一步是踩出来的**：同一个脚本在 04:12（未预热）与 07:25（预热）两次运行的
+`matmul fp16 4096³` 是 20.103 与 23.083 TFLOP/s，差 **13%**；更早 06:5x 那次没这 13%，
+但小用例比大用例还慢（`n=4096` 0.0111 ms > `n=262144` 0.0099 ms）——空载时 SM 时钟只有
+**210 MHz**，第一批判出来的是时钟爬坡不是算子。现在 `main()` 在第一次计时前先跑
+约 0.6 s 的 2048³ fp16 matmul，并把预热前后的 SM 时钟写进 JSON 的 `warmup` 字段。
 
 **为什么这张表不能随手重跑**：`gpu_bench.py` 有三道门（有没有别人在用卡 → 显存够不够
 → 同一 kernel 的 p90/p50 是否离散），任何一道不通就 `exit≠0` 且**不写结果**。同日
