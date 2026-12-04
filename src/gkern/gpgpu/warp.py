@@ -57,6 +57,7 @@ class DivergenceReport:
     warps: int = 0
     instructions: int = 0
     active_lane_cycles: int = 0
+    issued_lane_slots: int = 0
     diverged_branches: int = 0
     branch_count: int = 0
 
@@ -64,15 +65,17 @@ class DivergenceReport:
         self.warps += 1
         self.instructions += trace.instructions
         self.active_lane_cycles += trace.active_lane_cycles
+        self.issued_lane_slots += trace.issued_lane_slots
         self.diverged_branches += trace.diverged_branches
         self.branch_count += trace.branch_count
 
     @property
     def efficiency(self) -> float:
-        slots = self.instructions * 32
-        if slots == 0:
+        # 分母必须来自各 warp 自己的 warp_size：写死 32 会让 warp_size≠32 的报告
+        # 少算 4 倍效率（2026-12-04 审计发现，见 notes/five-questions-2026-12-04.md）。
+        if self.issued_lane_slots == 0:
             return 1.0
-        return self.active_lane_cycles / float(slots)
+        return self.active_lane_cycles / float(self.issued_lane_slots)
 
     @property
     def divergence_rate(self) -> float:

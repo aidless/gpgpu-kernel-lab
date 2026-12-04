@@ -1,0 +1,268 @@
+# 五问审计 · gpgpu-kernel-lab · 2026-12-04
+
+审计者：独立会话（fq-gpgpu）。仓库 HEAD 起点 `f62a7a0`。
+
+## 0. 环境事实与证据边界（先读这一节，它决定每个数字怎么读）
+
+| 事实 | 命令 | 输出 |
+|---|---|---|
+| GPU 被别的会话占着，本轮**未**跑任何 CUDA 基准 | `nvidia-smi --query-gpu=memory.used,utilization.gpu --format=csv` | `4697 MiB, 54 %` |
+| 机器负载很高（所有墙钟数字都带噪声） | `uptime` | `load average: 12.8 ~ 16.9`（16 核） |
+| Python / numpy | `python3 -V`；`python3 -c "import numpy;print(numpy.__version__)"` | `3.12` / `2.5.2` |
+| 静态分析工具 | `which ruff flake8 vulture cloc` | 只有 `ruff`、`flake8`；`vulture`/`cloc` **未安装**（所以下文重复率/死代码用自写 AST 脚本，脚本贴在正文里） |
+
+因此：本轮所有性能数字都是 CPU 侧、且是在负载 13 上量出来的。**同一进程内交替 A/B**（第 1 节的 `ab.py`）是唯一抗噪声的对比方式；两次独立整跑的数字只作参考，会标注"跨进程、不同负载"。
+
+---
+
+## 1. 第一问：性能提升 100 倍
+
+### 1.1 基线（改动前，原样贴）
+
+```
+cd '/home/liuzewen/F:\deepseek/gpgpu-kernel-lab'
+PYTHONPATH=src nice -n 10 python3 benchmarks/run_benchmarks.py
+```
+原始输出存 `notes/.fq-evidence/bench-baseline.txt`（整份），计时行摘录（列：`numpy 墙钟 ms` / `模型预测 µs`）：
+
+| 用例 | 基线 ms | 模型预测 µs |
+|---|---|---|
+| vector_add (4096,) | 1.362 | 0.48 |
+| vector_add (65536,) | 15.975 | 7.68 |
+| vector_add (262144,) | 119.626 | 30.72 |
+| softmax_rows (64,64) | 4.155 | 0.32 |
+| softmax_rows (64,256) | 3.302 | 1.28 |
+| softmax_rows (64,1024) | 5.303 | 5.12 |
+| matmul_tiled 256³ tile=16 | 752.457 | 84.48 |
+| matmul_tiled 256³ tile=32 | 189.262 | 43.52 |
+| matmul_tiled 256³ tile=64 | 35.949 | 23.04 |
+| **九行合计** | **1127.4** | — |
+
+### 1.2 profile：钱花在哪（改之前）
+
+`/tmp/fq/prof1.py` 拆分编译/执行：vector_add 262144 编译 0.28 ms、执行 109.1 ms；matmul 256³ tile=16 编译 2.1 ms、执行 787.6 ms → **瓶颈 100% 在执行器，不在编译**。
+
+`/tmp/fq/prof2.py` 按 IR op 计时（matmul tile=32，64 个 block，共 185.9 ms）：`load` 2048 次 51.6 ms（27.8%，25.2 µs/次）、`add` 4288 次 17.2 ms、`const` 7552 次 14.0 ms、`lt` 4224 次 11.7 ms、`expand_dims` 2176 次 11.3 ms（5.2 µs/次）、`dot` 1024 次 6.4 ms。vector_add 262144（1024 个 block，99.6 ms）：`load` 2048 次 40.4 ms（40.6%，19.7 µs/次）。
+
+根因（`src/gkern/compiler/codegen.py:126` 的 `_execute_block` 与 `:163` 的 `_eval`）：**每一条 IR 指令对一个只有 256–4096 元素的 tile 单独发一次 numpy 调用**，单次调用固定开销 2–27 µs，而一次 256³ matmul 有 423 条指令 × 256 个 block = 10.8 万次 Python 层 numpy 调用。算力不是瓶颈，**每 block 的 Python 循环才是**。
+
+### 1.3 改动：整批执行器（本次唯一代码改动，见 git commit）
+
+`src/gkern/compiler/codegen.py` 新增 `execute(program, buffers, stats=None, strategy="auto")`：
+- `_can_batch`：无共享内存、grid≥2、所有 op 在可批量集合内 → 走 `_execute_grid`，否则原逐 block 路径（`strategy="block"` 显式走老路径，用于 A/B 与回归）。
+- `_execute_grid`：把 grid 切成批（每批中间值上限 `_GRID_BATCH_BYTES = 64 MiB`），**同一条 IR 指令一次作用在整个 batch 轴**（`pid` 变成向量、`load` 用 `(nb,)+shape` 的花样下标、`sum/max` 的 `axis+1`），store 用一次 batched scatter 写完。
+- 语义不变：`_scatter` 被两条路径共用；`_align` 把广播补维放在 batch 轴**之后**。
+
+对拍闸：`tests/test_codegen_batch.py`（13 条用例）在 vector_add/matmul/ragged 边/bias_gelu 广播/softmax/layernorm/smem 回退/单 block 回退上，逐元素 `assert_array_equal` 比较两条路径。**门能红**：把 `_align` 注入成"右侧补 1"，bias_gelu 的 maxdiff = 3.992511749267578（非 0），说明这个错会被抓到。
+
+### 1.4 实测倍数（受控 A/B：同进程、交替、各取 5 次最小值）
+
+```
+PYTHONPATH=src nice -n 10 python3 notes/.fq-evidence/ab.py     # 脚本已随附
+```
+```
+用例                                block(ms)   auto(ms)      加速
+vector_add (4096,)                    1.688      0.389   4.34x
+vector_add (65536,)                  24.790      2.997   8.27x
+vector_add (262144,)                 82.749      8.398   9.85x
+softmax_rows (64,64)                  4.691      0.349  13.44x
+softmax_rows (64,256)                 5.086      0.437  11.65x
+softmax_rows (64,1024)                4.925      1.056   4.66x
+matmul 256^3 tile=16                541.358     61.482   8.81x
+matmul 256^3 tile=32                153.476     31.337   4.90x
+matmul 256^3 tile=64                 31.981     12.041   2.66x
+合计                                  850.742    118.487   7.18x
+```
+
+跨进程整跑（两次独立运行、负载不同）合计 1127.4 ms → 83.9 ms ≈ **13.4×**（`notes/.fq-evidence/bench-baseline.txt` vs 改动后同命令输出）。**保守数字取受控 A/B 的 7.2×**；13.4× 里有一部分是两次运行负载不同带来的偏差。
+
+所有非计时行（融合等式 74112→49536=True、BN∤N 行 82432→49664、smem 字节相等 True、bank 冲突 32→992/1056、roofline 表、bf16 精度表）在改动后**逐字相同** → 没有改口径。
+
+### 1.5 100 倍够不够得着？不够。证据是"reference 地板"
+
+同一个算式用 numpy 自己算（同机、同负载、20 次取最小）：
+
+```
+native a@b (256^3)   : min=2.35 ms  p50=7.38 ms  max=19.92 ms   (14.3 GFLOP/s)
+native a@b (512^3)   : min=1.85 ms  p50=15.94 ms max=39.96 ms   (145.2 GFLOP/s)
+native x+y (262144)  : min=0.039 ms
+native softmax(64,1024): min=0.197 ms
+```
+
+- 九行套件里 3 行是 256³ matmul。基线 35.949 ms ÷ 100 = **0.359 ms**，比 numpy 自己算同一个 256³ matmul 的最小值 2.35 ms 还快 6.5×。**100× 在这台机器上物理不可达**，除非允许换数学等价的不同算法（那就不是"同一份 IR 变快"）。
+- 整套的 native 地板 ≈ 3×2.35 + 0.039 + 0.197 ≈ **7.3 ms**（若按 p50 算 ≈ 22 ms）；基线 1127.4 ms ÷ 7.3 ms ≈ **154×** 是"把所有 Python 开销清零、只剩 numpy"的理论上限。
+- 现在我们 118.5 ms（A/B 口径），离 native 地板还有 **16×** 的差距。
+
+剩余瓶颈（批量路径 profile，`/tmp/fq/prof3.py`）：matmul tile=16 共 47.3 ms 里 `load` 占 39.4%（18.6 ms / 64 次）、`add` 占 26.1%、`dot` 只占 4.4%；vector_add 262144 共 3.43 ms 里 `load` 占 58.3%。也就是钱全部花在**地址/掩码整数运算 + 花样下标 gather**上：matmul tile=16 每跑一遍要处理 9.3M 个 tile 元素（tile=64 只要 4.0M），而真算法只有 33.5 MFLOP。
+
+**裁决**：采纳本次改动（+7.2×，可复算、语义不变、有对拍闸）。**"100×"这个目标不采纳**——目标值低于同机 numpy 自身的水平（0.359 ms < 2.35 ms），继续在同一种执行模型里不可能达到；要到 100× 必须换执行模型，见第 4 节。实测 7.2×，剩余瓶颈是 IR 逐行解释器本身的地址与掩码整数运算。
+
+---
+
+## 2. 第二问：删掉一半代码，保留所有功能
+
+### 2.1 先证明功能没少
+
+```
+cd '/home/liuzewen/F:\deepseek/gpgpu-kernel-lab'
+PYTHONPATH=src nice -n 10 python3 -m pytest          # 改动前：163 passed
+PYTHONPATH=src nice -n 10 python3 -m pytest          # 改动后：180 passed in 22.04s
+PYTHONPATH=src nice -n 10 python3 eval/run_cases.py  # 20/20 cases passed（改动前后各一次，均绿）
+```
+
+### 2.2 前后行数（真输出）
+
+```
+find . -name '*.py' -not -path './.git/*' -exec wc -l {} + | tail -1   # 改动前 8887 total；改动后 8997（+110：整批执行器 + 两个新测试文件）
+find src -name '*.py' | xargs wc -l | tail -1                          # 改动前 4489；改动后 4503
+find tests -name '*.py' | xargs wc -l | tail -1                        # 2153（改动前）
+```
+`cloc` **未安装**（`which cloc` 无输出），上面的 `wc -l` 是原始行数；另用 AST 脚本拆出真正代码行：总 8887 行 = 空行 1778（20.0%）+ docstring 1373（15.4%）+ 注释 311（3.5%）+ **实际代码 5679 行（63.9%）**。
+
+### 2.3 可删空间到底有多大（三类，都是实测）
+
+| 类别 | 测量命令 | 结果 |
+|---|---|---|
+| 重复代码（6 行归一化窗口、跨文件/同文件） | 自写 AST/切片脚本（正文附），对 6798 非空行 | 重复窗口 14 个、占用 186 行 = **2.7%** |
+| 死代码（零引用 def/class，排除 dunder 与 pytest 收集的 `test_*`） | 自写符号表脚本 + 逐个 `grep -rn` 复核 | **11 个符号、64 行 = 0.7%** |
+| 过度抽象/冗余依赖 | `ruff check --statistics src` | 161 findings，主体是 UP006(65)/UP045(29) 类型注解现代化，不是抽象 |
+
+64 行死代码清单（`path:line`，**本轮不删**，理由见裁决）：`src/gkern/compiler/ir.py:50 is_scalar`(2)、`:196 stores`(2)、`:202 clone`(28)；`src/gkern/gpgpu/device.py:132 iter_threads`(8)；`src/gkern/gpgpu/kernel.py:96 reset_mask`(2)、`:246 dtype_of`(2)；`src/gkern/gpgpu/memory.py:105 names`(2)；`src/gkern/gpgpu/warp.py:49 wasted_lane_slots`(2)、`:121 binary`(6)；`src/gkern/torch_ext/custom_ops.py:44 _known_int`(8)、`:102 _gelu_tanh`(2)。逐个 `grep -rn` 复核均为"仅 1 处提及=定义本身"，`.md`/`docs/` 里也无引用。
+
+**裁决：不采纳"删一半"。** 实测可删上限是 2.7% 重复 + 0.7% 死代码 ≈ **0.5–3.4%（约 40–300 行）**，远不到 50%；再往下删只能删功能或删测试，按题面第 2 条通用约束即作废。想靠近"一半"只有一条路：删掉 15.4% 的 docstring——但这个仓库的定位是教学实验室（`README.md:1` 自述 "A CPU-runnable lab for GPU 技能"），docstring 是交付物本身，删了等于删功能。死代码按 `AGENTS.md` 第 34 条"只提不删"处理，进待办。
+
+---
+
+## 3. 第三问：边界条件与逻辑漏洞
+
+枚举方法：按 **输入域 / 并发 / 失败注入 / 资源上限 / 时序 / 权限** 六类逐类扫；每类给"查了什么 + 结论"。真漏洞给最小复现。扫法 = 手写探针脚本 + 随机形状 fuzz + 静态分析（`ruff --select F`）。
+
+### 3.1 输入域（已查：形状/ dtype / 参数取值）
+
+| 探针 | 结果（改动前） |
+|---|---|
+| `ops.run_softmax(np.zeros((3,0)))` | **IndexError**（`codegen.py:317` `buf[safe]`，`np.clip(offs,0,-1)` 夹到 -1） |
+| `ops.run_layernorm` 同上 | 同上 IndexError |
+| `ops.run_vector_add(x, x, block=0)` | `ZeroDivisionError` |
+| `ops.run_matmul(a, b, bk=0)` | `ZeroDivisionError` |
+| `ops.run_softmax(x, block_n=0)` | 静默当成"自动"，不报错（`block_n or ...` 把 0 当 None） |
+| `ops.run_layernorm(const_col, eps=0.0)` | 输出全 `nan` + `RuntimeWarning` |
+| `run_vector_add` 传 float64 | 静默降成 float32，与 float64 参考 maxdiff 2.367e-07 |
+| `run_matmul` K=0（(4,0)x(0,5)） | 返回 (4,5) 全零，**正确** |
+
+**已修 1（采纳）**：零宽行（N=0）。修法：`src/gkern/ops/__init__.py` 的 `run_softmax`/`run_layernorm` 在 `n == 0` 时抛 `ValueError("N 必须 > 0，收到 shape=…")`——与仓库里既有的 `BLOCK_N < N` 拒绝风格一致。同时在 `src/gkern/compiler/codegen.py` 的 load 分支加空缓冲区短路（`buf.shape[0] == 0 → 直接返回 other`），因为手写 kernel 直接 load 空 buffer 仍会炸，而那里原有的注释正写着"这样既不会 IndexError"——注释与实现对不上。
+RED→GREEN：`tests/test_edge_cases.py::test_softmax_rejects_zero_width_rows` / `::test_layernorm_rejects_zero_width_rows`，改动前 `IndexError`、改动后 `4 passed`（整个文件）。
+**不修（进待办）**：`block=0`/`bk=0` 的 `ZeroDivisionError`（应改成显式 ValueError，但这要动 6 个 runner 的参数校验，属于另一轮的范围）；`block_n=0` 静默当 auto（同类）；`eps=0` 出 NaN（数学上正确，属文档责任）；float64 静默降精度（GPU 语义本就 fp32，但应在 docstring 写明）。
+
+### 3.2 并发（已查：多 warp / 多 block 的写冲突与掩码链）
+
+| 探针 | 结果 |
+|---|---|
+| 4 个 block 写同一地址 | 得到确定值 3.0，**无竞争检测**——模型把 GPU 上本应"未定义"的竞争定义成了最后一个 writer 赢 |
+| 嵌套 branch 的 mask 恢复 | `src/gkern/gpgpu/warp.py:129` 每次 branch 后 `self.mask = base_mask`；`WarpContext.mask` 是 `warp.mask` 的 property 视图（历史 bug #1 已修），逐层嵌套后仍能复原——读代码 + `tests/test_gpgpu_model.py` 现有发散用例通过 |
+| 批量执行与逐 block 的写序 | 两种策略下 store 都走同一个 `_scatter`；`tests/test_codegen_batch.py` 的 ragged/bias_gelu 用例逐元素相等 |
+| `Warp.binary` | **零调用**（`grep -rn "\.binary" ` 0 命中），是死代码（见第 2 节） |
+
+竞争不检测**不修**：这是 SIMT 教学模型的有意简化（真 GPU 上也是未定义行为），要修得给 `GlobalMemory.store` 加"本 kernel 内哪些地址被多个 block 写过"的追踪，成本远大于收益。进待办并在 README 写明"模型不检测数据竞争"。
+
+### 3.3 失败注入（已查：缺参数 / 非法参数 / 超限）
+
+| 探针 | 结果 |
+|---|---|
+| 缺少输入 buffer | `KeyError`/`ValueError`（`tests/test_compiler.py:143` 已有用例） |
+| block 超过 `max_warps_per_sm*32` | `Device.validate` 返回问题列表 → `launch` 抛 `ValueError`（`kernel.py:188`） |
+| 未知 op | `NotImplementedError`（`codegen.py` `_eval` 末尾） |
+| 未知 strategy | `ValueError("未知的执行策略：…")`（本次新增，`codegen.py`） |
+| `_can_batch` 误判（smem / 单 block） | 单测 `test_smem_program_falls_back`、`test_single_block_program_falls_back` 断言**必须回退**，防止"静默走错路径" |
+| 越界 load（负下标 / 超尾） | `valid = mask & (offs>=0) & (offs<size)` + clip + where，语义为"越界读不产生数据依赖"；空缓冲区那个洞已补（见 3.1） |
+
+### 3.4 资源上限（已查：批量执行的内存峰值、批大小）
+
+| 探针 | 结果 |
+|---|---|
+| `/usr/bin/time -v` 跑 512³ matmul(tile=32/64) | `Maximum resident set size (kbytes): 74220`（74 MB），批量执行没有把内存打爆 |
+| 批切分预算 | `_GRID_BATCH_BYTES = 64 MiB` / 每 block 中间值字节数，向下取整、最少 1 → matmul tile=16 切成 2 批、tile=64 切 1 批 |
+| grid 乘积为 0（M=0） | `_can_batch` 判 <2 → 回退逐 block，循环 0 次；`tests/test_ops.py:271` 等空输入用例通过 |
+
+### 3.5 时序（已查：墙钟测量的可复现性）
+
+同一命令连跑 3 次：vector_add 262144 = 7.738 / 8.398 / 12.303 ms。**±60% 波动**来自机器负载（load 12.8–16.9），不是代码。→ 本报告一律以"同进程交替 A/B 取最小值"为主口径，跨进程整跑只作旁证。
+
+### 3.6 权限（已查：文件系统/网络/子进程）
+
+`grep -rn "subprocess\|os.system\|requests\|urllib\|open(" src/` → 只有 `open` 读自身数据，无网络、无子进程、无写系统路径。本轮未跑 GPU、未杀任何进程、未改 `.git` 之外的东西。**无需权限面结论**。
+
+### 3.7 静态分析抓到的真 bug（已查，未修）
+
+`ruff check --select F821,F841,F401 src tests eval benchmarks scripts`：
+- **F821 ×2**：`benchmarks/triton/bench_softmax_triton.py:101` 与 `:103` 引用了未定义的 `x`（`triton.testing.do_bench(lambda: triton_softmax_rows(x))`）。这个脚本一跑到该分支就 `NameError`。**不能实测**（需要 triton + 空闲 GPU，本轮 GPU 被占用）→ 只有静态证据，进待办。
+- F841 ×2（`tests/test_schedule.py:116` `wide`、`tests/test_torch_ext.py:284` `mode` 赋值未用）、F401 ×1（`src/gkern/ops/__init__.py:15` 的 `tl` 别名）：无害，进待办。
+
+**裁决**：采纳 3.1 的零宽行修复 + 空缓冲区防御（有 RED→GREEN 与全套测试绿）。其余真实发现按"改一处、验一处"的纪律进待办，不在本轮扩大改动面。
+
+---
+
+## 4. 第四问：假设无限时间，重审技术方案
+
+### 4.1 现状的最贵决定
+
+**最贵的决定：把"每条 IR 指令 = 一次 numpy 调用"当作执行器的基本单位，并且以"一个 grid 单元 = 一个 Python block"为循环体。**
+
+代价可以量化：一次 256³ matmul 编译出 423 条 IR 指令，逐 block 执行要 10.8 万次 numpy 调用（第 1.2 节 profile）；批量执行后仍是 423 次**作用于 9.3M 元素的整型运算**，而真算法只有 33.5 MFLOP。也就是说这个执行器的指令开销与它要模拟的算术量处在同一数量级——**它天然比任何真实后端慢 1–2 个数量级，且这个比例不随 tile 调优改善**（第 1.5 节：tile=16 与 tile=64 的加速比分别是 8.8× 和 2.7×，说明越接近 numpy 已有的高效路径，批量执行的收益越小）。
+
+### 4.2 如果今天重做
+
+1. **执行器分层，把"语义参考"和"快路径"彻底分开**：`execute(..., strategy="block")` 只做**参考实现/对拍 oracle**（它现在的价值就是这个，第 1.3 节的对拍闸正好用它）；对外性能路径改成"IR → 融合后的 numpy 表达式树"（每个 Tile 编译成一个 `np.einsum`/广播表达式，整个 kernel 一次求值），或直接调 torch 后端。
+2. **IR 里显式带亲和地址信息**：`load(offsets)` 现在只知道一串 int64 下标，执行器无法判断"这是连续段"还是"真的 gather"。若 `Tile` 上带 `offset_kind: "contiguous" | "strided" | "gather"`，连续情形可以直接切片（`buf[a:b].reshape(...)`）而不是 2 MB 级花样下标——profile 显示 `load` 占 25–58%，这一条就能吃掉其中大半。
+3. **掩码下沉成"静态已知未掩码"**：matmul 的 `lt`/`and`/`where` 在每个 tile 上是重复计算；若 pass 能证明"tile 整除、无尾块"，直接去掉掩码链（`_eval` 里 4 个 op 就消失）。
+4. **不做的事**：不建议把执行器改成 JIT（numba/Cython）。理由是收益/成本比最差：JIT 只省 Python 解释开销（这正是本次批量执行已经拿掉的），留下来的整型运算量不减少。
+
+### 4.3 最贵决定的迁移成本与回滚点
+
+| 项 | 内容 |
+|---|---|
+| 迁移成本 | `execute(program, buffers)` 是**唯一**的对外契约（`codegen.run` 只转发它），调用方只有 `ops/*.py` 与 `scripts/verify_numbers.py`。新后端可以并行实现为 `strategy="vectorized"`，**不改任何调用方**。工作量估计：2.2 节的重复率只有 2.7%，说明代码本身没烂到要重写，改动集中在 1 个文件 + 1 个新模块。 |
+| 回滚点 | `execute(..., strategy="auto")` 的 `auto` 分支这一行：把默认值改回 `"block"` 即整体回滚，语义不变（本次已用同一机制保证 block 路径逐字未改）。 |
+| 与第 1/2 条的交叉 | 4.2 的 1/2/3 三条**不会让第 1 节的结论失效**：本次的批量执行是"同一模型内的 7.2×"，新方案是"换模型后的另一档收益"，两者正交；但会**让第 1 节"剩余 16× 差距"这句话过期**，届时需重测。第 2 节的"可删只有 3.4%"结论不受影响。 |
+
+**裁决**：采纳方向 4.2-2（`offset_kind` 元数据，成本最低、直击 25–58% 的 load 开销）进待办作为下一步；4.2-1（执行器分层）采纳为**架构结论**但不在本轮实施（改动面超出"低风险可验证"）；4.2-4（JIT）**不采纳**，理由是收益被本次批量执行吃掉、整型运算量不减。注意区分：4.2-1 是"真该改"（决定天花板），4.2-3 只是"更优雅"（省几条 IR，不动数量级）。
+
+---
+
+## 5. 第五问：以顶级工程师的标准打磨一遍
+
+只列**有判据**的差距。格式：现状证据 → 改法 → 验证方式。
+
+| # | 项 | 现状证据 | 改法 | 验证 | 裁决 |
+|---|---|---|---|---|---|
+| 5.1 | 可测试性 | 本次新增 2 个测试文件 17 条用例后 `pytest` 从 163 → **180 passed in 22.04s**（`PYTHONPATH=src python3 -m pytest`） | 已做：批量执行的对拍闸 + 边界回归闸 | 已做（RED→GREEN 截图见 3.1） | 采纳（已完成） |
+| 5.2 | 错误处理 | `block=0`/`bk=0` → `ZeroDivisionError`；`block_n=0` 静默当 auto（3.1 表） | 在 6 个 runner 入口统一 `_positive_int(name, value)` 校验 | 每条给一个 `pytest.raises(ValueError)` 用例 | 不采纳本轮（改动面 6 处，进待办） |
+| 5.3 | 命名与边界 | `DivergenceReport.efficiency` 用 `instructions*32` 而 `WarpTrace.efficiency` 用 `warp_size` —— **同名两个口径**，warp_size=8 时报告效率算成 0.25（应为 1.0） | 报告累计 `issued_lane_slots`，分母来自各 warp 自己 | `tests/test_edge_cases.py::test_divergence_report_efficiency_uses_the_actual_warp_size` + `::test_divergence_report_efficiency_matches_warp_trace_for_mixed_warps` | **采纳（已修，RED→GREEN）** |
+| 5.4 | 依赖与配置 | `pyproject.toml` 依赖齐全（numpy/torch/scipy，scipy 只被 `compiler/codegen.py:58` 的 erf 懒加载用）；无 lint 配置段 | 加 `[tool.ruff]` 只开 F 规则（其余 161 条 UP/I 属风格迁移） | `ruff check --select F` 应为 0（现状 5 条，见 3.7） | 不采纳本轮（进待办） |
+| 5.5 | 文档与复现 | 文档漂移**当场被抓**：新增用例后 `verify_numbers.py` 报 `FAIL doc_test_count[README.md]: got=141 want=153`，`FAIL doc_test_count[docs/jd-mapping.md]` | 把 README 三处 + `docs/jd-mapping.md` 的 141→153、163→180 更新 | `PYTHONPATH=src python3 scripts/verify_numbers.py` → `全部数字复算通过。`；`--selftest` → `FAIL selftest_injected_wrong_value: got=24576 want=24577` + `selftest ok：注入错误期望值后闸确实红了。` | **采纳（已修）**；这条同时证明该仓库的数字门是**能红的**，不是装饰 |
+| 5.6 | CI | `.github/workflows/ci.yml` 已覆盖：双 Python 版本矩阵、CPU torch、C++ 扩展 verify、pytest、quickstart、`verify_numbers.py` + `--selftest`、benchmarks + 产物断言 | 缺一步 `python3 eval/run_cases.py`（`grep -c run_cases .github/workflows/*.yml` = 0），而它在本机是 20/20 的验收口径 | 本地先跑通该命令，再进 CI；CI 生效需要 push（本轮禁止） | 不采纳本轮（进待办） |
+| 5.7 | 死代码 | 64 行 / 11 个符号零引用（第 2.3 节清单） | 按 AGENTS 第 34 条"只提不删"，删除权留给仓库主人 | — | 只提 |
+
+---
+
+## 6. 待办 / 未做
+
+**没做完的**
+
+1. **GPU 侧数字全部未测量**：GPU 被另一会话占用（4.6 GiB / 54%），按约束未跑 `benchmarks/device_peak.py`、`gpu_bench.py` 与任何 CUDA 基准。第 1 节的 native numpy 地板是 CPU 口径；真卡上的 roofline 结论未在本轮复核。缺：一张空闲 GPU + ≥15 分钟独占比。
+2. **100× 未达成**：实测 7.2×（受控）/13.4×（跨进程）。卡在"IR 逐行解释"这个执行模型本身的地址/掩码运算上（1.5 节）；要突破得做 4.2-1/4.2-2，本轮未做。
+3. **"删一半"未达成**：实测可删上限 0.5–3.4%（重复 2.7% + 死代码 0.7%），按纪律不敢用删测试/删 docstring 凑数。
+4. `benchmarks/triton/bench_softmax_triton.py:101,103` 的 `F821 未定义 x` **只做了静态判定**，未实跑复现（缺 triton + 空闲 GPU）。
+5. Q5 的 5.2（6 处参数校验）、5.4（ruff 配置）、5.6（CI 加 eval 步骤）只做了判定，未落代码。
+
+**待办清单（按性价比排序，都不在本轮改动面内）**
+
+1. 给 `load` 的 `Tile` 加 `offset_kind`（continuous/strided/gather），连续情形走切片而非花样下标 —— 直击 25–58% 的 load 开销。
+2. 6 个 runner 的统一参数校验（`block`/`bn`/`bk` > 0，`block_n=0` 不再静默），配套 `pytest.raises`。
+3. 修 `benchmarks/triton/bench_softmax_triton.py` 的 `x` 未定义；清 2 处未用局部变量与 1 处未用导入。
+4. 删 11 个符号 64 行死代码（清单见 2.3；AGENTS 第 34 条：需仓库主人点头）。
+5. `pyproject.toml` 加 `[tool.ruff]`（先只开 F），CI 加 `python3 eval/run_cases.py`。
+6. README 写明"模型不检测数据竞争"（3.2 节）。
+7. 若要 100×：按 4.2-1 做执行器分层，把 block 路径降级为 oracle、新增融合表达式后端；回滚点是 `execute` 的 `strategy` 默认值。
+
+**本轮实际改动（可追溯）**：`src/gkern/compiler/codegen.py`（整批执行器 + 空缓冲区防御）、`src/gkern/gpgpu/warp.py`（报告效率分母）、`src/gkern/ops/__init__.py`（零宽行拒绝）、`tests/test_codegen_batch.py`（新增）、`tests/test_edge_cases.py`（新增）、`README.md` + `docs/jd-mapping.md`（文档数字跟随）、`benchmarks/results/bench.{json,md}`（基准重跑产物）。**未 push。**

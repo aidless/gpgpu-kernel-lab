@@ -61,14 +61,14 @@ cuBLAS 1024³ matmul 结果有限）。唯一仍然缺的是 **CUDA 工具链**�
 ```bash
 cd gpgpu-kernel-lab
 # 方式 A（推荐，避免 PEP 668 externally-managed 报错）：源码直跑，不安装
-PYTHONPATH=src python3 -m pytest            # 163 个用例通过（含 C++ 扩展；未构建扩展时 141 passed + 1 模块级 skip）
+PYTHONPATH=src python3 -m pytest            # 180 个用例通过（2026-12-04 实测：本机未构建 gkern_cpp 时 180 passed / 0 skipped）
 PYTHONPATH=src python3 examples/quickstart.py
 PYTHONPATH=src python3 benchmarks/run_benchmarks.py
 
 # 方式 B（正常 venv 内）：editable 安装后直接 pytest
 python3 -m venv .venv && source .venv/bin/activate
 pip install -e ".[dev]"                       # numpy + torch + pytest（可再加 pybind11）
-pytest                                        # 同上 163 个用例
+pytest                                        # 同上 180 个用例
 ```
 
 2026-11-01 实测：宿主机是 PEP 668 externally-managed（`pip install -e .` 被拒），
@@ -425,13 +425,13 @@ PYTHONPATH=src python3 benchmarks/gpu_bench.py       # 算子：真卡计时 + �
 ## 测试与自检闸
 
 ```bash
-PYTHONPATH=src python3 -m pytest              # 163 passed（含 C++ 扩展；未构建扩展时 141 passed + 1 个模块级 skip）
+PYTHONPATH=src python3 -m pytest              # 180 passed（2026-12-04 实测：本机未构建 gkern_cpp，0 skipped）
 PYTHONPATH=src python3 scripts/verify_numbers.py            # 重算文档里每个数字
 PYTHONPATH=src python3 scripts/verify_numbers.py --selftest # 证明这个闸会红
 ```
 
-仓库现有 **141 个测试函数**（含 C++ 扩展时 pytest 收集 163 条用例；未构建扩展时
-141 passed + 1 个模块级 skip）。这个「函数个数」被 `verify_numbers.py` 当断言盯着——
+仓库现有 **153 个测试函数**，pytest 收集 **180 条用例**（2026-12-04 实测：本机未构建
+C++ 扩展时 180 passed / 0 skipped）。这个「函数个数」被 `verify_numbers.py` 当断言盯着——
 用例数会随可选扩展变，函数个数不会，所以拿它做机器无关的文档闸。
 
 `scripts/verify_numbers.py` 是「文档数字会漂移」这个问题的可执行对策：它把
@@ -578,7 +578,7 @@ SELFTEST: 期望变红；若上面仍全绿则这套题无效
 |---|---|---|
 | 同一 axis 的 expr **和** raises 一起红 | 该模块接口/签名被改（如 `DeviceInfo` 默认参数、`wave_stats` 改名） | 读报错栈定位到 `source` 指的那行，先修实现再决定是否改题 |
 | 只有 expr 红、raises 绿 | 数值漂移，不是签名破坏（典型：`peak_flops` 公式或 `shared_bank_conflicts` 计数口径变了） | 用 `verify_numbers.py` 复算确认新值，改代码或改题**两处同改** |
-| `doc/readme` 红而 expr 全绿 | 文档漂移：代码是对的，README 的数字没跟着改 | 只改 README（本仓历史上漂移过两次：58→68→74→141 个测试函数） |
+| `doc/readme` 红而 expr 全绿 | 文档漂移：代码是对的，README 的数字没跟着改 | 只改 README（本仓历史上漂移过两次：58→68→74→141→153 个测试函数） |
 
 `make eval` 的两段也是有意的：题库红说明「判据本身站不住」，pytest 红说明「实现坏了」。
 两者同时红时先看 pytest——实现坏了，题库红只是它的回声。

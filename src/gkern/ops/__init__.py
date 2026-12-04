@@ -85,6 +85,10 @@ def run_scale_gelu(x: np.ndarray, scale: float = 1.0, block: int = 256) -> OpRes
 def run_softmax(x: np.ndarray, block_n: Optional[int] = None) -> OpResult:
     x = np.ascontiguousarray(x, dtype=np.float32)
     m, n = _require_2d("softmax", x)
+    if n == 0:
+        # 零宽行：整行归约没有单位元，执行器会在空缓冲区上崩（IndexError）。
+        # 与其让它炸在下游，不如在这里给出定义好的拒绝。
+        raise ValueError(f"softmax 的 N 必须 > 0，收到 shape={x.shape}")
     bn = block_n or 1 << max(0, (n - 1).bit_length())
     if bn < n:
         # 单遍归约要求整行装进一个 BLOCK_N；BLOCK_N < N 时只会算前 BLOCK_N 列，
@@ -109,6 +113,9 @@ def run_layernorm(x: np.ndarray, w: np.ndarray, b: np.ndarray,
         raise ValueError(f"layernorm 权重 W 形状必须为 ({n},)，收到 {w.shape}")
     if b.shape != (n,):
         raise ValueError(f"layernorm 偏置 B 形状必须为 ({n},)，收到 {b.shape}")
+    if n == 0:
+        # 零宽行：整行归约没有单位元，执行器会在空缓冲区上崩（IndexError）。
+        raise ValueError(f"layernorm 的 N 必须 > 0，收到 shape={x.shape}")
     bn = block_n or 1 << max(0, (n - 1).bit_length())
     if bn < n:
         raise ValueError(f"layernorm 的 BLOCK_N={bn} 必须 ≥ N={n}（一行必须装进一个 block）")
