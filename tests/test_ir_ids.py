@@ -5,6 +5,8 @@ id 与下标一旦错位，**代码不会报错**，只会静默读到别的指�
 隐式的（`program.instrs[tid]`），到现在才落成断言。第二例证明断言破了之后会退化成
 线性查找，而不是摸到别人身上。
 """
+import copy
+
 import numpy as np
 import pytest
 
@@ -14,7 +16,9 @@ from gkern.compiler.ir import Tile, tile_at
 
 
 def _program():
-    return ops.run_vector_add(np.ones(4096, np.float32), np.ones(4096, np.float32), 1024).program
+    """注意：`compile_kernel` 有追踪缓存，返回的是**同一份** Program——要改就先 deepcopy。"""
+    return copy.deepcopy(
+        ops.run_vector_add(np.ones(4096, np.float32), np.ones(4096, np.float32), 1024).program)
 
 
 def test_ids_equal_positions_after_compile_and_passes():

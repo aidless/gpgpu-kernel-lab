@@ -402,6 +402,17 @@ def _fast_hits(fast: Optional[Dict[int, tuple]], tid: int, nb: int) -> bool:
     return (span + 1) * (nb or 1) * itemsize >= _MIN_VIEW_BYTES
 
 
+def _affine_known(fast: Optional[Dict[int, tuple]], tid: int) -> bool:
+    """``tid`` 的地址花纹能不能算出来（**不管**这次数据量够不够走视图）。
+
+    mask 证明只需要「地址的上下界」，不需要「这次真的用视图」——小块上不走视图，
+    但 ``offs < n`` 照样能被证明恒真，于是 ``lt`` 与 gather 里的 ``clip``/``where``
+    都可以省掉。之前这条判据错借了 :func:`_fast_hits`（带字节门槛），搞成「小块上
+    连 mask 都不证明」，实测 4096 元素那档光 ``load`` 每条就要 66.6 µs。
+    """
+    return bool(fast) and tid in fast
+
+
 def _views_in_use(program: Program, fast: Optional[Dict[int, tuple]], nb: int) -> bool:
     """这一次执行里，有没有任何一条访存真的会走视图。
 
@@ -434,7 +445,7 @@ def _proven_masks(program: Program, fast: Optional[Dict[int, tuple]],
     「没人读却必须算」——2026-12-04 的 profile 里 ``add`` 占 62.4%、``lt`` 占 12.4%。
     证出恒真之后 ``program_id``→``mul``→``add``→``lt`` 整条链一起变成死代码。
     """
-    if not _views_in_use(program, fast, nb):
+    if not fast:
         return set()
     terms: Dict[int, np.ndarray] = {}
     for (aff, _span, _isz) in fast.values():
@@ -446,8 +457,8 @@ def _proven_masks(program: Program, fast: Optional[Dict[int, tuple]],
     def proven(offsets_id: int, mask_id) -> bool:
         if mask_id is None:
             return False
-        if not _fast_hits(fast, offsets_id, nb):
-            return False                     # 这次本来就不过视图，mask 省不掉
+        if not _affine_known(fast, offsets_id):
+            return False                     # 地址花纹算不出来，上下界无从谈起
         node = program.instrs[mask_id]
         if not isinstance(node, Tile) or node.op not in ("lt", "le") or len(node.args) != 2:
             return False
@@ -503,9 +514,9 @@ def _dead_tiles(program: Program, fast: Optional[Dict[int, tuple]], nb: int,
     offsets**（视图已经不看它了），展开 store 时也跳过（同理）。这正是第一版写错的地方：
     把所有 tile 的 args 一并当根，等于宣告「什么都可达」，于是死集合恒为空。
     """
-    if not _views_in_use(program, fast, nb):
-        return set()
     proven = proven or set()
+    if not _views_in_use(program, fast, nb) and not proven:
+        return set()
 
     def needed(node) -> list:
         """展开这个节点时，哪些 id 还必须求值。"""
