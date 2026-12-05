@@ -248,6 +248,8 @@ def _scatter(program: Program, buffers: Dict[str, np.ndarray], node: StoreInstr,
     """
     val = values[node.value]
     mask = values[node.mask] if node.mask is not None else None
+    if mask is not None and np.ndim(mask) == 0:
+        mask = None if bool(mask) else np.zeros((), dtype=bool)   # 证明恒真 = 不需要 mask
     buf = buffers[node.buffer].reshape(-1)   # GPU 的地址空间是一维的
     if _affine_store(buf, program.tile(node.offsets).shape, node, val, mask,
                      values, nb, fast):
@@ -323,6 +325,11 @@ def _affine_base(aff: Affine, values: Dict[int, np.ndarray]) -> Optional[np.ndar
 # vector_add n=4096（16 KiB）0.99×、softmax_rows 64×64（16 KiB）1.00×、
 # softmax_rows 64×256（64 KiB）1.18×，门槛取两者之间。
 _MIN_VIEW_BYTES = 32 * 1024
+
+# 「已证明恒真」的 mask 用同一个 0 维 True 表示：广播到任何形状都不复制内存。
+# 之前这里是给每个 mask 造一个 (nb,)+shape 的 ones 数组——向量化之后它就是纯开销：
+# 262144 个元素的 bool 数组 0.24 ms，占 `vector_add` 一次执行的 6%。
+_PROVEN_TRUE = np.ones((), dtype=bool)
 
 
 def _is_dense_block(aff: Affine, shape: tuple) -> bool:
@@ -474,16 +481,13 @@ def _proven_masks(program: Program, fast: Optional[Dict[int, tuple]],
 
 
 def _proven_values(program: Program, proven: set, nb: int) -> Dict[int, np.ndarray]:
-    """把「已证明恒真的 mask」预先放成全真数组。
+    """把「已证明恒真的 mask」预置成同一个 0 维 True。
 
-    为什么不干脆放个 ``True`` 哨兵：mask 的消费者（``_align``/广播/``np.where``）
-    都按数组处理，哨兵会在 ``.ndim`` 上炸——而这一步本来就是省算力不是省类型。
+    为什么不是给每个 mask 造一个整块 ones 数组：广播和 ``np.where`` 都按数组处理，
+    0 维 True 在它们眼里就是「全真」，**且不复制内存**；而造数组那一步在本机实测
+    占 ``vector_add`` 一次执行的 6%（262144 个 bool 的分配 + 填充）。
     """
-    out: Dict[int, np.ndarray] = {}
-    for tid in proven:
-        shape = tuple(program.tile(tid).shape)
-        out[tid] = np.ones(((nb,) + shape) if nb else shape, dtype=bool)
-    return out
+    return {tid: _PROVEN_TRUE for tid in proven}
 
 
 def _dead_tiles(program: Program, fast: Optional[Dict[int, tuple]], nb: int,
@@ -652,6 +656,9 @@ def _affine_load(node: Tile, values: Dict[int, np.ndarray], buf: np.ndarray,
     if len(node.args) < 2:
         return view
     valid = np.asarray(values[node.args[1]], dtype=bool)
+    if valid.ndim == 0:                      # 已证明恒真：不用扫一遍整块元素
+        return view if bool(valid) else np.full(view.shape, node.attrs.get("other", 0.0),
+                                                dtype=buf.dtype)
     if nb and valid.ndim < view.ndim:
         valid = _align(valid, view.ndim)
     if valid.shape != view.shape:
@@ -676,7 +683,8 @@ def _affine_store(buf: np.ndarray, offs_shape: tuple, node: StoreInstr,
         return False
     aff = fast[node.offsets][0]
     shape = tuple(offs_shape)            # 静态形状本来就是「每个 block」的形状
-    if mask is not None and not np.asarray(mask, dtype=bool).all():
+    if mask is not None and not (np.ndim(mask) == 0 and bool(mask)) \
+            and not np.asarray(mask, dtype=bool).all():
         return False
     view = _affine_view(buf, aff, shape, _affine_base(aff, values), nb)
     if view is None:
@@ -725,17 +733,22 @@ def _eval(node: Tile, values: Dict[int, np.ndarray],
                 raise ValueError("offsets 被跳过，但 _eval 没拿到 program，补算不了")
             _fill_missing(program, node.args[0], values, buffers, pid_coord, smem, nb, fast)
         offs = np.asarray(values[node.args[0]], dtype=np.int64)
+        proven_true = False
         if len(node.args) > 1:
             m = values[node.args[1]]
-            if nb:
+            proven_true = np.ndim(m) == 0 and bool(m)
+            if nb and not proven_true:
                 m = _align(m, offs.ndim)
-            valid = np.broadcast_to(m, offs.shape).astype(bool)
+            valid = None if proven_true else np.broadcast_to(m, offs.shape).astype(bool)
         else:
-            valid = np.ones(offs.shape, dtype=bool)
+            valid = np.ones(offs.shape, dtype=bool)   # 无 mask：仍按「越界给 other」处理
         if buf.shape[0] == 0:
             # 空缓冲区：任何下标都越界，直接给出 other。少了这一条，下面的
             # np.clip(offs, 0, -1) 会夹到 -1，再 buf[-1] 就 IndexError。
             return _ensure(np.full(offs.shape, other, dtype=buf.dtype), node.shape, nb)
+        if proven_true:
+            # mask 已证明恒真：地址一定在界内，连 clip 与 where 都不用做
+            return _ensure(buf[offs], node.shape, nb)
         valid = valid & (offs >= 0) & (offs < buf.shape[0])
         # 越界下标先夹到合法范围再取，最后用 where 把无效位置换回 other：
         # 这样既不会 IndexError，也保住了「越界读不产生数据依赖」的语义。

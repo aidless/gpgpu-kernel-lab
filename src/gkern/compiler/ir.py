@@ -19,7 +19,7 @@ numpy 执行器（正确性参考）、代价模型（估算访存/算力）、S
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Dict, Optional, Sequence, Tuple
+from typing import Any, Dict, Optional, Sequence, Tuple, Union
 
 import numpy as np
 
@@ -295,9 +295,27 @@ class Program:
 # ---------------------------------------------------------------------------
 # 仿射推导
 # ---------------------------------------------------------------------------
+def tile_at(program: Program, tid: int) -> Union[Tile, StoreInstr, SmemStoreInstr]:
+    """按 id 取指令，并把「id == 下标」这个假设当场兑现。
+
+    这条捷径以前是隐式的：``program.instrs[tid]`` 直接用 id 当下标。它成立的前提是
+    「每次分配 id 都等于当时列表长度」——``emit`` 满足，但任何手工 append 或奇怪的深拷贝
+    都会破坏它，而且破坏之后**不会报错**，只会静默摸到另一条指令上。
+    所以这里先断言，破了就退化成线性查找（慢，但正确）。
+
+    2026-12-04 补：AGENTS 23 的五问待办里挂了四轮，就是这一条。
+    """
+    if 0 <= tid < len(program.instrs) and getattr(program.instrs[tid], "id", None) == tid:
+        return program.instrs[tid]
+    for node in program.instrs:              # 只有 id 与下标不一致时才会走到这里
+        if getattr(node, "id", None) == tid:
+            return node
+    raise KeyError(f"program {program.name!r} 里没有 id={tid} 的指令")
+
+
 def _scalar_of(program: Program, tid: int) -> Optional[int]:
     """取一个「标量整数常量」tile 的值；不是常量就返回 None。"""
-    node = program.instrs[tid]
+    node = tile_at(program, tid)
     if not isinstance(node, Tile) or node.op != "const" or node.shape:
         return None
     value = node.attrs.get("value")
