@@ -51,13 +51,13 @@ def _autotune_configs():
             for (bm, bn, bk, warps, stages) in CONFIGS]
 
 
-@triton.autotune(configs=_autotune_configs(), key=["M", "N", "K", "IEEE"])
+@triton.autotune(configs=_autotune_configs(), key=["M", "N", "K", "PRECISION"])
 @triton.jit
 def fused_mlp_kernel(
     A, B, BIAS, C,
     M: tl.constexpr, N: tl.constexpr, K: tl.constexpr,
     BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,
-    IEEE: tl.constexpr,
+    PRECISION: tl.constexpr,
 ):
     """``C = gelu(A @ B + bias)``，K 方向整段累加在寄存器里，epilogue 只在最后做一次。"""
     pid_m = tl.program_id(0)
@@ -74,10 +74,7 @@ def fused_mlp_kernel(
                     mask=m_mask[:, None] & (offs_k[None, :] < K), other=0.0)
         b = tl.load(B + offs_k[:, None] * N + offs_n[None, :],
                     mask=(offs_k[:, None] < K) & n_mask[None, :], other=0.0)
-        if IEEE:
-            acc += tl.dot(a, b, input_precision="ieee")
-        else:
-            acc += tl.dot(a, b)
+        acc += tl.dot(a, b, input_precision=PRECISION)
 
     bias = tl.load(BIAS + offs_n, mask=n_mask, other=0.0)
     x = acc + bias[None, :]
@@ -114,13 +111,13 @@ def pick_config(m: int, k: int, n: int, dtype: torch.dtype) -> tuple[int, int, i
     return (64, 64, 32, 4, 3)
 
 
-def launch_fused(a, w, bias, out, m, k, n, cfg):
+def launch_fused(a, w, bias, out, m, k, n, cfg, precision: str = "ieee"):
     """按给定 (BM, BN, BK, warps, stages) 起一次（绕过 autotune，用 ``.fn``）。"""
     bm, bn, bk, warps, stages = cfg
     grid = (triton.cdiv(m, bm), triton.cdiv(n, bn))
     fused_mlp_kernel.fn[grid](a, w, bias, out, m, n, k,
                               BLOCK_M=bm, BLOCK_N=bn, BLOCK_K=bk,
-                              IEEE=(a.dtype == torch.float32),
+                              PRECISION=precision,
                               num_warps=warps, num_stages=stages)
 
 
@@ -128,7 +125,7 @@ def launch_best(a, w, bias, out, m, k, n):
     """让 autotune 选配置起一次（按 M/N/K/dtype 缓存）。"""
     grid = lambda meta: (triton.cdiv(m, meta["BLOCK_M"]), triton.cdiv(n, meta["BLOCK_N"]))  # noqa: E731
     fused_mlp_kernel[grid](a, w, bias, out, m, n, k,
-                           IEEE=(a.dtype == torch.float32))
+                           PRECISION=("ieee" if a.dtype == torch.float32 else "ieee"))
 
 
 def sweep(a, w, bias, out, m, k, n, iters: int):
@@ -223,6 +220,68 @@ def run_case(m: int, k: int, n: int, dtype: torch.dtype, peak: dict, iters: int,
     }
 
 
+def precision_scan(peak: dict, iters: int = 10) -> list[dict]:
+    """fp32 的精度档位扫描：同一条融合 kernel，``ieee``/``tf32``/``tf32x3`` 各量一次。
+
+    为什么值得单独一栏：``2048³`` fp32 上 Triton 输 cuBLAS 9%，扫完 8 个分块只追回 6%
+    ——差的是「IEEE fp32 的 ``tl.dot`` 用不上张量核」。TF32 用得上，但尾数只有 10 位。
+    所以这一栏必须同时给**耗时**和**相对 fp64 的误差**，只给速度就是耍流氓。
+
+    ``tf32x3`` 是「三次 TF32 拼回 fp32 精度」的补偿算法：误差回到 IEEE 水平，代价是三次
+    乘法——这张卡上它是**三档里最慢的**，实测比 IEEE 还慢 2–3 倍，所以只列出来当反例。
+    """
+    dev = torch.device("cuda")
+    rows = []
+    for (m, k, n) in ((512, 512, 512), (1024, 512, 1024), (2048, 2048, 2048)):
+        a = torch.randn(m, k, device=dev, dtype=torch.float32)
+        w = torch.randn(k, n, device=dev, dtype=torch.float32)
+        bias = torch.randn(n, device=dev, dtype=torch.float32)
+        out = torch.empty(m, n, device=dev, dtype=torch.float32)
+        ref = torch.nn.functional.gelu(a.double() @ w.double() + bias.double())
+        scale = float(ref.abs().max()) or 1.0
+        fl = flops_matmul(m, k, n)
+        cfg = pick_config(m, k, n, torch.float32)
+
+        variants: list[tuple[str, object, object]] = [
+            ("torch fp32 (IEEE)", None, False),
+            ("torch fp32 (TF32)", None, True),
+        ]
+        for prec in ("ieee", "tf32", "tf32x3"):
+            variants.append((f"triton {prec}", prec, None))
+
+        for label, precision, tf32 in variants:
+            if precision is None:
+                def fn(tf32=tf32):
+                    old = torch.backends.cuda.matmul.allow_tf32
+                    torch.backends.cuda.matmul.allow_tf32 = tf32
+                    try:
+                        return torch.nn.functional.gelu(torch.addmm(bias, a, w))
+                    finally:
+                        torch.backends.cuda.matmul.allow_tf32 = old
+                got = fn()
+                torch.cuda.synchronize()
+                ms = min(time_cuda(fn, iters, 2) for _ in range(3))
+            else:
+                def fn(precision=precision):
+                    launch_fused(a, w, bias, out, m, k, n, cfg, precision)
+                    return out
+                got = fn().clone()
+                torch.cuda.synchronize()
+                ms = min(time_cuda(fn, iters, 2) for _ in range(3))
+
+            err = float((got.double() - ref).abs().max())
+            rows.append({
+                "shape": f"{m}x{k}x{n}", "variant": label,
+                "ms": round(ms, 5),
+                "tflops": round(fl / (ms / 1e3) / 1e12, 3),
+                # 只有 triton ieee / torch IEEE 的「占峰值」才有意义：分母是 IEEE fp32 的持续峰值
+                "frac_of_ieee_peak": round(100 * fl / (ms / 1e3) / (peak["fp32_tflops"] * 1e12), 1),
+                "max_abs_err": float(f"{err:.4g}"),
+                "rel_err_vs_scale": float(f"{err / scale:.3g}"),
+            })
+    return rows
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--peak-json", type=pathlib.Path,
@@ -231,6 +290,8 @@ def main() -> int:
     ap.add_argument("--iters", type=int, default=20)
     ap.add_argument("--autotune", action="store_true",
                     help="让 triton.autotune 现场选配置（换卡时用；默认走 pick_config）")
+    ap.add_argument("--precision-scan", action="store_true",
+                    help="fp32 的 ieee/tf32/tf32x3 精度-速度对照（写 triton_precision_scan.json）")
     ap.add_argument("--tune", action="store_true",
                     help="只扫分块（2048³ fp32/fp16），看写死的 64×64×32 差多少")
     args = ap.parse_args()
@@ -255,6 +316,21 @@ def main() -> int:
     time_cuda(lambda: warm @ warm, 20, 3)
     print(f"设备 {name}；Triton {triton.__version__}；分母量于 unix "
           f"{peak['measured_at_unix']}", file=sys.stderr)
+
+    if args.precision_scan:
+        rows = precision_scan(peak, args.iters)
+        out_json = OUT_DIR / "triton_precision_scan.json"
+        OUT_DIR.mkdir(parents=True, exist_ok=True)
+        out_json.write_text(json.dumps({"device": name, "rows": rows},
+                                       ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        print("| 形状 | 变体 | ms | TFLOP/s | 占 IEEE 峰值 | 最大绝对误差 | 相对误差(÷max|ref|) |")
+        print("|---|---|---|---|---|---|---|")
+        for r in rows:
+            print(f"| {r['shape'].replace('x','×')} | {r['variant']} | {r['ms']:.5f} | "
+                  f"{r['tflops']:.3f} | {r['frac_of_ieee_peak']:.1f}% | "
+                  f"{r['max_abs_err']:.3g} | {r['rel_err_vs_scale']:.3g} |")
+        print(f"\n写盘：{out_json}")
+        return 0
 
     if args.tune:
         rc = 0

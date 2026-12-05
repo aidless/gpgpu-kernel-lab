@@ -369,6 +369,8 @@ FLOP 砍到 1/64，就用不上满卡的并行度。**同一个算子报百分�
 python3 benchmarks/device_peak.py
 PYTHONPATH=src python3 benchmarks/gpu_bench.py --peak-json benchmarks/results/device_peak.json
 PYTHONPATH=src python3 benchmarks/triton_fused_mlp.py     # 融合 MLP：Triton 对照 torch 两段式
+PYTHONPATH=src python3 benchmarks/triton_fused_mlp.py --precision-scan   # ieee/tf32/tf32x3 精度-速度
+PYTHONPATH=src python3 benchmarks/triton_fused_mlp.py --tune             # 扫分块（换卡时）
 ```
 
 **融合算子的实测缺口：Triton 把 epilogue 搬进循环尾部（2026-12-04 19:2x）**
@@ -404,6 +406,26 @@ addmm 写一遍 `C`、gelu 再读一遍写一遍——多出来的 `2·M·N·4` 
 0.9062 ms），而 64×128×32/w4 是 0.8143 ms，差 11%。`--autotune` 留着给换卡时用；
 计时改成「Triton 与 torch 交替、重复 3 轮取最小」，因为顺序一换比值就能从 0.80× 翻到
 1.01×（见上文访存快路径那节的同一条教训）。
+
+**精度换速度：TF32 值 1.45×，代价是三位十进制精度（同一脚本 `--precision-scan`）**
+
+上一节说「fp32 大形状追不平 cuBLAS，因为 IEEE fp32 的 `tl.dot` 用不上张量核」——
+那换成 TF32 值多少？这一栏把耗时和**相对 fp64 参考的误差**一起给（只给速度是耍流氓）：
+
+| 形状 | ieee ms | tf32 ms | ieee/tf32 | tf32x3 ms | ieee 相对误差 | tf32 相对误差 | torch TF32 ms |
+|---|---|---|---|---|---|---|---|
+| 512×512×512 | 0.0504 | 0.0347 | **1.45×** | 0.1483 | 5.1e-06 | 8.1e-04 | 0.0590 |
+| 1024×512×1024 | 0.1847 | 0.1286 | **1.44×** | 0.5137 | 4.2e-06 | 7.3e-04 | 0.2558 |
+| 2048×2048×2048 | 3.5538 | 2.3822 | **1.49×** | 9.4734 | 2.4e-06 | 7.7e-04 | 2.2432 |
+
+三句读数：①**TF32 稳定值 1.45–1.49×**，与形状无关——这是「张量核 vs SIMT」的比值，不是
+调参问题；②代价是相对误差从 **4e-6 掉到 8e-4**（约三位十进制），所以「要不要开」是精度
+预算问题，不是快慢问题；③`tf32x3`（三次 TF32 拼回 fp32）误差确实回到 4e-6，但**比 IEEE
+还慢 3 倍**——在这张卡上没有使用价值，列出来是为了别有人以为它「两头都要」。
+
+注意最后两列：全矩阵 `2048³` 上 **cuBLAS 的 TF32（2.2432 ms）比我这个 Triton TF32（2.3822 ms）
+还快 6%**——融合 epilogue 省下的那趟读写（0.107 ms）确实拿到了，但 GEMM 本体仍差一点。
+也就是说：同一精度下 cuBLAS 的 GEMM 更优，我们的优势只在「少跑一趟 epilogue」。
 
 三条口径说明（它们不依赖某个具体数字，先写清楚免得下次读表读错）：
 

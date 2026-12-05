@@ -1,0 +1,140 @@
+{
+  "device": "NVIDIA GeForce RTX 3060 Laptop GPU",
+  "rows": [
+    {
+      "shape": "512x512x512",
+      "variant": "torch fp32 (IEEE)",
+      "ms": 0.06144,
+      "tflops": 4.369,
+      "frac_of_ieee_peak": 94.6,
+      "max_abs_err": 3.74e-05,
+      "rel_err_vs_scale": 3.82e-07
+    },
+    {
+      "shape": "512x512x512",
+      "variant": "torch fp32 (TF32)",
+      "ms": 0.05903,
+      "tflops": 4.547,
+      "frac_of_ieee_peak": 98.4,
+      "max_abs_err": 0.03112,
+      "rel_err_vs_scale": 0.000318
+    },
+    {
+      "shape": "512x512x512",
+      "variant": "triton ieee",
+      "ms": 0.05038,
+      "tflops": 5.328,
+      "frac_of_ieee_peak": 115.3,
+      "max_abs_err": 0.0005025,
+      "rel_err_vs_scale": 5.13e-06
+    },
+    {
+      "shape": "512x512x512",
+      "variant": "triton tf32",
+      "ms": 0.03471,
+      "tflops": 7.733,
+      "frac_of_ieee_peak": 167.4,
+      "max_abs_err": 0.0791,
+      "rel_err_vs_scale": 0.000808
+    },
+    {
+      "shape": "512x512x512",
+      "variant": "triton tf32x3",
+      "ms": 0.14833,
+      "tflops": 1.81,
+      "frac_of_ieee_peak": 39.2,
+      "max_abs_err": 0.0004808,
+      "rel_err_vs_scale": 4.91e-06
+    },
+    {
+      "shape": "1024x512x1024",
+      "variant": "torch fp32 (IEEE)",
+      "ms": 0.19057,
+      "tflops": 5.634,
+      "frac_of_ieee_peak": 122.0,
+      "max_abs_err": 6.096e-05,
+      "rel_err_vs_scale": 5.18e-07
+    },
+    {
+      "shape": "1024x512x1024",
+      "variant": "torch fp32 (TF32)",
+      "ms": 0.2558,
+      "tflops": 4.198,
+      "frac_of_ieee_peak": 90.9,
+      "max_abs_err": 0.03189,
+      "rel_err_vs_scale": 0.000271
+    },
+    {
+      "shape": "1024x512x1024",
+      "variant": "triton ieee",
+      "ms": 0.18468,
+      "tflops": 5.814,
+      "frac_of_ieee_peak": 125.8,
+      "max_abs_err": 0.0004981,
+      "rel_err_vs_scale": 4.23e-06
+    },
+    {
+      "shape": "1024x512x1024",
+      "variant": "triton tf32",
+      "ms": 0.12856,
+      "tflops": 8.352,
+      "frac_of_ieee_peak": 180.8,
+      "max_abs_err": 0.08659,
+      "rel_err_vs_scale": 0.000735
+    },
+    {
+      "shape": "1024x512x1024",
+      "variant": "triton tf32x3",
+      "ms": 0.51369,
+      "tflops": 2.09,
+      "frac_of_ieee_peak": 45.2,
+      "max_abs_err": 0.0004809,
+      "rel_err_vs_scale": 4.08e-06
+    },
+    {
+      "shape": "2048x2048x2048",
+      "variant": "torch fp32 (IEEE)",
+      "ms": 4.06491,
+      "tflops": 4.226,
+      "frac_of_ieee_peak": 91.5,
+      "max_abs_err": 0.0002673,
+      "rel_err_vs_scale": 1.09e-06
+    },
+    {
+      "shape": "2048x2048x2048",
+      "variant": "torch fp32 (TF32)",
+      "ms": 2.24323,
+      "tflops": 7.659,
+      "frac_of_ieee_peak": 165.8,
+      "max_abs_err": 0.06968,
+      "rel_err_vs_scale": 0.000285
+    },
+    {
+      "shape": "2048x2048x2048",
+      "variant": "triton ieee",
+      "ms": 3.55384,
+      "tflops": 4.834,
+      "frac_of_ieee_peak": 104.6,
+      "max_abs_err": 0.0005989,
+      "rel_err_vs_scale": 2.45e-06
+    },
+    {
+      "shape": "2048x2048x2048",
+      "variant": "triton tf32",
+      "ms": 2.38218,
+      "tflops": 7.212,
+      "frac_of_ieee_peak": 156.1,
+      "max_abs_err": 0.1887,
+      "rel_err_vs_scale": 0.000773
+    },
+    {
+      "shape": "2048x2048x2048",
+      "variant": "triton tf32x3",
+      "ms": 9.47338,
+      "tflops": 1.813,
+      "frac_of_ieee_peak": 39.3,
+      "max_abs_err": 0.0004973,
+      "rel_err_vs_scale": 2.04e-06
+    }
+  ]
+}
