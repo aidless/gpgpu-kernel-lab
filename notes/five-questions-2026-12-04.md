@@ -496,3 +496,84 @@ Triton TF32（2.3822 ms）**快 6%**。也就是说我们的优势只剩「少�
 **本轮实际改动**：`benchmarks/triton_fused_mlp.py`（`precision_scan()` + `--precision-scan`）、
 `benchmarks/results/triton_precision_scan.json`（新增）、`README.md`（精度一节 + 复现命令）。
 提交 `0b30982`；**未推送**。
+
+## 第 12 节：哨兵化与「id==下标」断言（2026-12-04 20:2x，复核 548de79）
+
+> 触发：用户「全做」。上一轮结尾列了三件，本节收掉前两件（第三件是 99 个项目的五问欠账，
+> 另派批次在跑）。
+
+**Q1 性能还能不能翻一百倍**
+
+不能，而且这一轮连「再快 20%」都拿不到。刚才那次画像（`/tmp/prof3.py`，monkeypatch 包住
+`_fast_tiles`/`_proven_masks`/`_dead_tiles`/`_proven_values`/`_eval`/`_scatter`/`_affine_load`/
+`_affine_store`/`run`）在 `vector_add` n=262144、BLOCK=1024、单次 3.77 ms 里给出：
+
+| 阶段 | 耗时 | 占比 |
+|---|---|---|
+| `run()` 合计 | 3.031 ms | 80.5% |
+| `_eval`（5 次） | 1.255 ms | 33.3% |
+| `_scatter`（1 次） | 1.025 ms | 27.2% |
+| └ `_affine_store` | 1.009 ms | 26.8% |
+| `_proven_values` | 0.238 ms | 6.3% |
+| `_proven_masks` | 0.228 ms | 6.0% |
+| `_affine_load`（2 次） | 0.209 ms | 5.6% |
+| `_dead_tiles` / `_fast_tiles` | 0.036 / 0.017 ms | 0.9% / 0.4% |
+| `run()` 之外（`ascontiguousarray`×2、`empty_like`、编译缓存） | 0.734 ms | 19.5% |
+
+能砍的只有 `_proven_values` 那 6.3%——它当时给每个「已证明恒真」的 mask 造一个
+`(nb,)+shape` 的 bool 数组，262144 个元素。改成共享的 **0 维 True 哨兵**之后：
+
+| 用例 | 旧（整块 ones） | 新（0 维哨兵） | 倍数 |
+|---|---|---|---|
+| vadd 65536 | 1.889 ms | 1.813 ms | 1.042× |
+| vadd 262144 | 5.602 ms | 5.295 ms | 1.058× |
+| softmax 64×1024 | 1.910 ms | 1.903 ms | 1.003× |
+| gelu 65536 | 5.314 ms | 5.251 ms | 1.012× |
+
+（同进程交替 15 轮、`time.process_time()`、每模式取最小 20% 均值；脚本 `/tmp/ab_sentinel.py`。）
+
+**剩下的 33% 是 `_eval` 的逐条 numpy 调用本身**——`add` 一条就是一次 262144 元素的
+`np.add`，但外面还套着 5 次 `_eval` 分发、`values` 字典存取、`_ensure` 规整。这是
+**执行器分层**的问题（把「一条 IR = 一次 numpy 调用」改成「一个表达式 = 一次 numpy 调用」），
+不是本轮能顺手解决的东西。100 倍不在这一层：现在 `vector_add 4.19M` 已经跑到
+**310.8 GB/s = 实测峰值 98.7%**，内存带宽就是天花板。
+
+**Q2 砍一半代码还能不能保留功能**
+
+这一轮真删的只有「造整块 ones 数组」那几行（`_proven_values` 从 5 行变 1 行），加上把
+`_scalar_of` 里隐式的 `program.instrs[tid]` 换成 `tile_at(...)`——**代码净增**（`tile_at`
+带断言与线性兜底，22 行 + 61 行测试）。不硬凑。
+
+**Q3 边界与漏洞**
+
+- 0 维哨兵的边界一共踩到两次，都当场修了：①「无 mask」也被当成「已证明」→
+  `IndexError: index 4096 is out of bounds for axis 0 with size 4096`（`test_out_of_bounds_falls_back_to_masked_gather`
+  抓到，改回「无 mask 仍夹取 + where」）；②0 维 mask 先过 `_align` → `IndexError: tuple index
+  out of range`（`codegen.py:199`），把 `ndim == 0` 分支提到前面即修好。
+- `id == 下标` 这个假设以前**破了不会报错**，只会静默摸到另一条指令上——`tile_at` 现在先断言、
+  破了退化线性查找、找不到抛 `KeyError`。测试里把整表 id 全 +1000 来验证兜底路径。
+- 仍未覆盖：`StoreInstr`/`SmemStoreInstr` 没有 `id` 字段，`tile_at` 用 `getattr(node, "id", None)`
+  兜住；若将来给它们加 id，`tile_at` 的语义要重新想（它现在只该被用来取值指令）。
+
+**Q4 无限时间重审**
+
+更彻底的做法是不在「已证明」上打哨兵，而是**在编译期把 mask 从 IR 里删掉**（真值已证明，
+消费者直接不传 mask），这样运行时连「这是不是一个哨兵」都不用判。本轮没做是因为 pass 层
+没有「删参数」的机制，加它要动 `passes.py` 的签名与 `_copy_tile` 的重编号——超出「顺手」。
+
+**Q5 顶级工程师打磨**
+
+`_PROVEN_TRUE` 是模块级常量而非每次 `np.ones(())`；`_scatter` 里 0 维 False 也没有漏
+（映射成 0 维 False，走原 gather 分支）；两个新分支都配了能红的测试。
+
+**本轮新增待办**
+
+1. 执行器分层：把同一条链上的逐条 `_eval` 合成一个 numpy 表达式（`add`/`mul`/比较/`where`
+   不做归约的那部分）；预期收益要看「链长 × 元素数」，先量再改。
+2. `run()` 之外那 19.5% 的固定开销（两份 `ascontiguousarray` + `empty_like`）——输入本来就
+   连续时这两次复制是可以省的，但要先证明调用方不会拿非连续数组进来。
+3. ~~`_scalar_of` 的 id→下标假设~~（本轮完成，见 Q3）。
+
+**本轮实际改动**：`src/gkern/compiler/codegen.py`（哨兵 + 三处消费分支）、
+`src/gkern/compiler/ir.py`（`tile_at` + `_scalar_of` 改走它）、`tests/test_ir_ids.py`（新增 4 例）、
+`README.md` 与 `docs/jd-mapping.md`（172 函数 / 207 用例）。提交 `548de79`；**未推送**。
