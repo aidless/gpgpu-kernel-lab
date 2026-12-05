@@ -577,3 +577,73 @@ Triton TF32（2.3822 ms）**快 6%**。也就是说我们的优势只剩「少�
 **本轮实际改动**：`src/gkern/compiler/codegen.py`（哨兵 + 三处消费分支）、
 `src/gkern/compiler/ir.py`（`tile_at` + `_scalar_of` 改走它）、`tests/test_ir_ids.py`（新增 4 例）、
 `README.md` 与 `docs/jd-mapping.md`（172 函数 / 207 用例）。提交 `548de79`；**未推送**。
+
+## 第 13 节：两处「固定成本」——追踪缓存与 mask 证明解绑（2026-12-04 20:5x，复核 841b1c0）
+
+> 第 12 节收掉哨兵化之后，画像里剩下的 19.5%「run 之外」查下去是**每次重新追踪**；
+> 顺带发现 mask 证明错借了视图的字节门槛。两处都不是算法改动，是把固定成本拿掉。
+
+**Q1 性能还能不能翻一百倍**
+
+这一节拿到的是 **1.07–1.47×**，而且证据很干净：
+
+| 改动 | 配对 A/B（中位比值） | 说明 |
+|---|---|---|
+| `compile_kernel` 追踪缓存 | vadd 4096 **1.38×**、65536 **1.15×**、262144 1.04×、softmax 64×1024 1.14× | 单次追踪 **189 µs**；vector_add 65536 整条才 1.3 ms |
+| `_proven_masks` 解绑字节门槛 | vadd 4096 1.07×、8192 1.07×、65536 **1.47×**、gelu 65536 1.10×、softmax 0.99–1.00× | 25 轮配对中位，四分位见脚本输出 |
+
+关键的一件事：**旧判据把「能不能证明 mask 恒真」和「这次数据量够不够走视图」绑在一起**
+（`_proven_masks` 里直接用了带 32 KiB 门槛的 `_fast_hits`）。于是小块上 `lt`、`clip`、
+`where` 三样照付——4096 元素那档光 `load` 一条就要 66.6 µs。拆成 `_affine_known`
+（只看地址花纹算不算得出来）+ 让 `_dead_tiles` 在有证明时也跑（`lt` 因此可跳过）之后，
+小块从 0.80× 变成 1.07×，而且没有一例变慢。
+
+100 倍仍然不在这一层。顺手量了纯 numpy 地板（同一元素数、`/tmp/floor2.py`）：
+`262144` 个元素一次 ``np.add`` fp32 **46 µs**、int64 稠密 59.5 µs、int64 广播 105 µs、
+`clip` 199 µs、`buf[idx]` 456 µs、`np.where` 188 µs。也就是说**一条访存指令的下限就是
+50–450 µs**，而 `vector_add 4.19M` 现在是 0.1615 ms——它早就贴着 98.7% 带宽，
+不再吃这些固定成本。继续压的只有「小形状、多指令」那一档，天花板是 Python 里逐条发
+numpy 调用的开销，不是内存。
+
+**Q2 砍一半代码**
+
+`compile_kernel` 加了 60 行（缓存 + 键 + 清缓存），`_proven_masks` 净减 2 行（判据换成
+`_affine_known`）。**净增**，不硬凑。
+
+**Q3 边界与漏洞**
+
+- 缓存键不含缓冲区**内容**，只含形状/dtype/标量/常量/grid。这是对的（`trace` 只用
+  `Ptr(name, shape, dtype)`），但因此**返回的是同一份 `Program`**——我自己的
+  `test_ir_ids.py` 里那个「把 id 全 +1000」的用例立刻踩到：它改的是缓存里的那份，
+  后面的测试全跟着错。已改成先 `copy.deepcopy`，并在 `compile_kernel` 文档里写明
+  「想改先 deepcopy」。
+- `_dead_tiles` 的早退改成 `if not _views_in_use(...) and not proven`——只放宽到
+  「有证明时也跑」，没有把「视图」和「证明」彻底解耦（视图不成立时 offsets 仍然必须算，
+  因为要走 gather）。
+- 新增 `tests/test_trace_cache.py` 四例：命中返回同一对象、换一组数据复用 IR 结果逐元素
+  相等、不同形状/常量不串、`GKERN_NO_TRACE_CACHE=1` 真的关掉。
+
+**Q4 无限时间重审**
+
+真正的执行器分层还是没做。现在能说清它值多少：小形状上每条指令 ~10–25 µs 里有相当部分
+是**逐条 numpy 调用 + 字典存取**，把它们合成一个表达式树（只对 elementwise 链、不碰归约）
+能把「k 条指令」压成「1–2 次调用」。上界就是这个表：4096 元素时一次 `np.add` 46 µs 里
+真正的算术不到 5 µs。但这是新执行器，不是顺手改。
+
+**Q5 顶级工程师打磨**
+
+缓存有 256 条 FIFO 上限与 `clear_trace_cache()`；键用 `repr` 兜住不可哈希的常量；
+`_affine_known` 与 `_fast_hits` 的差别写进了 docstring（免得下一个人又把两者混用）。
+
+**本轮新增待办**
+
+1. 执行器分层：elementwise 链合成一次 numpy 表达式（上界见 Q1 的地板表），先量再改。
+2. `run()` 之外那 13–19% 的固定开销（两份 `ascontiguousarray` + `empty_like`）：输入本来就
+   连续时那两次复制可以省，但要证明调用方不会拿非连续数组进来。
+3. 缓存键对**内核闭包变量**是不设防的（`repr(fn)` 里有 `qualname`，闭包里改了值不会失效）——
+   目前仓库里的 kernel 都不闭包捕获变量，将来要捕获就得把闭包变量并进键。
+
+**本轮实际改动**：`src/gkern/compiler/__init__.py`（追踪缓存 + `clear_trace_cache`）、
+`src/gkern/compiler/codegen.py`（`_affine_known` + `_proven_masks` 解绑 + `_dead_tiles` 早退条件）、
+`tests/test_trace_cache.py`（新增 4 例）、`tests/test_ir_ids.py`（deepcopy）、
+`README.md` 与 `docs/jd-mapping.md`（176 函数 / 211 用例）。提交 `841b1c0`；**未推送**。
