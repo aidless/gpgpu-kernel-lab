@@ -1,0 +1,107 @@
+{
+  "device": "NVIDIA GeForce RTX 3060 Laptop GPU",
+  "peak": {
+    "measured_at_unix": 1796439779,
+    "bandwidth_gbps": 314.7,
+    "fp16_tflops": 22.48,
+    "fp32_tflops": 4.62
+  },
+  "rows": [
+    {
+      "shape": "64x32x48",
+      "dtype": "fp32",
+      "triton_ms": 0.04035,
+      "torch_ms": 0.0279,
+      "torch/triton": 0.692,
+      "triton_tflops": 0.005,
+      "triton_pct_of_peak": 0.1,
+      "triton_roofline_x": 476.89,
+      "extra_pass_ms_est": 0.0001,
+      "max_abs_err": 0.000473
+    },
+    {
+      "shape": "64x32x48",
+      "dtype": "fp16",
+      "triton_ms": 0.02524,
+      "torch_ms": 0.03108,
+      "torch/triton": 1.231,
+      "triton_tflops": 0.008,
+      "triton_pct_of_peak": 0.0,
+      "triton_roofline_x": 596.72,
+      "extra_pass_ms_est": 0.0,
+      "max_abs_err": 0.00673
+    },
+    {
+      "shape": "512x512x512",
+      "dtype": "fp32",
+      "triton_ms": 0.06717,
+      "torch_ms": 0.07235,
+      "torch/triton": 1.077,
+      "triton_tflops": 3.996,
+      "triton_pct_of_peak": 86.5,
+      "triton_roofline_x": 1.16,
+      "extra_pass_ms_est": 0.0067,
+      "max_abs_err": 0.000493
+    },
+    {
+      "shape": "512x512x512",
+      "dtype": "fp16",
+      "triton_ms": 0.03016,
+      "torch_ms": 0.04224,
+      "torch/triton": 1.401,
+      "triton_tflops": 8.901,
+      "triton_pct_of_peak": 39.6,
+      "triton_roofline_x": 2.53,
+      "extra_pass_ms_est": 0.0033,
+      "max_abs_err": 0.0311
+    },
+    {
+      "shape": "1024x512x1024",
+      "dtype": "fp32",
+      "triton_ms": 0.18611,
+      "torch_ms": 0.21929,
+      "torch/triton": 1.178,
+      "triton_tflops": 5.769,
+      "triton_pct_of_peak": 124.9,
+      "triton_roofline_x": 0.8,
+      "extra_pass_ms_est": 0.0267,
+      "max_abs_err": 0.0005
+    },
+    {
+      "shape": "1024x512x1024",
+      "dtype": "fp16",
+      "triton_ms": 0.06579,
+      "torch_ms": 0.07613,
+      "torch/triton": 1.157,
+      "triton_tflops": 16.32,
+      "triton_pct_of_peak": 72.6,
+      "triton_roofline_x": 1.38,
+      "extra_pass_ms_est": 0.0133,
+      "max_abs_err": 0.0313
+    },
+    {
+      "shape": "2048x2048x2048",
+      "dtype": "fp32",
+      "triton_ms": 3.96923,
+      "torch_ms": 3.6053,
+      "torch/triton": 0.908,
+      "triton_tflops": 4.328,
+      "triton_pct_of_peak": 93.7,
+      "triton_roofline_x": 1.07,
+      "extra_pass_ms_est": 0.1066,
+      "max_abs_err": 0.000605
+    },
+    {
+      "shape": "2048x2048x2048",
+      "dtype": "fp16",
+      "triton_ms": 0.82504,
+      "torch_ms": 0.89344,
+      "torch/triton": 1.083,
+      "triton_tflops": 20.823,
+      "triton_pct_of_peak": 92.6,
+      "triton_roofline_x": 1.08,
+      "extra_pass_ms_est": 0.0533,
+      "max_abs_err": 0.0631
+    }
+  ]
+}

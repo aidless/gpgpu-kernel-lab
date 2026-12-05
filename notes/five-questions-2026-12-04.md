@@ -361,3 +361,52 @@ mask 证明**不能**在视图门槛过不去时也做（小块上多花 18 µs�
 `_proven_masks`/`_proven_values`/`_dead_tiles`/`_fill_missing`/`_views_in_use` 与两处执行器
 接线）、`tests/test_affine_fastpath.py`（+4 例，共 18 例）、`README.md`（新增「访存快路径」
 一节，含三臂表与三道保险的边界）。**未 push。**
+
+---
+
+## 9. 第四轮复核（2026-12-04 晚）：把「跑了几趟」当成瓶颈量出来
+
+上两轮把 CPU 侧的地址算术消掉了，这一轮回到真卡，做「全做」里剩下的两件：bf16 softmax
+那一格、以及融合 MLP 的 roofline 缺口。环境：卡空闲（15 MiB / 6144 MiB，util 8%），
+CPU 侧 load average 11–20（另一会话），GPU 计时用 CUDA events + 预热。
+
+**Q1 性能 ×100**：不采纳，但换来了两个**可解释**的百分比。①`softmax bf16 4096×1024`
+0.0582 ms 读 288.2 GB/s = 分母的 91.6%，同形状 fp32 是 307.7 GB/s（97.8%）——bf16 省的是
+字节（时间减半 1.87×），带宽效率反而低 6 个点；②融合 MLP：Triton 把 bias+gelu 搬进
+`tl.dot` 循环尾部，`1024×512×1024` fp32 从 0.2193 ms 降到 0.1861 ms（**1.18×**），
+预测「省掉一趟 C 的读写 = 26.7 µs」、实测省 33 µs，**预测与实测对得上**才是这条改动的证据；
+`2048³ fp16` 到 **92.6%** 峰值。
+
+**Q2 删一半代码**：不采纳。这一轮反而是加代码（`benchmarks/triton_fused_mlp.py` 约 230 行），
+但它是**独立可跑的对照实验**，不是执行器的一部分——按第 34 条的思路，新增测量工具不算成本，
+把测量塞进主路径才算。
+
+**Q3 边界与漏洞**（四条，全部来自实际撞墙）：①`tl.math.tanh` 在 Triton 3.8 里没了（只剩
+`erf`），要显式 `from triton.language.extra import libdevice`；②kernel 里读全局常量必须
+`tl.constexpr(...)`，否则 `NameError: Cannot access global variable GELU_C`；③`record()`
+的主体里有个叫 `rows` 的结果列表，我在新增的分支里写了 `rows, cols = 4096, 1024`，直接
+`AttributeError: 'int' object has no attribute 'append'`——**同名遮蔽在批处理脚本里比在库里
+更常见**；④`softmax 64×列` 那一组全贴在 8–15 µs 启动地板上，bf16 与 fp32 的差只是地板噪声，
+所以另加 `4096×1024` 一组让工作集真的读 HBM（33.5 MB，按峰值该 0.107 ms）。
+
+**Q4 无限时间重审方案**：真正的做法是**不做两段式**——把 epilogue 融进 GEMM 是唯一不需要
+额外带宽的方案，这一轮已经做了；再往前是「按 5% 显存预警把算子分批」，也就是执行器分层的
+另一半。fp32 大形状上 Triton 输 9%（`ieee` 的 `tl.dot` 用不上张量核）说明：**融合的收益有
+上限，GEMM 本身的调优差距会把它吃回去**——要赢这一行得换 autotune（`triton.autotune` 扫
+分块）而不是继续手调常数。
+
+**Q5 顶级工程师打磨**：`triton_fused_mlp.py` 与 `gpu_bench.py` 共用同一套分母规矩（设备名 +
+24 h 保鲜）、同一套计时口径（CUDA events + 预热）、同一张「占峰值百分比」表；
+`bytes_softmax` 加了 `itemsize` 参数并写清「别拿 fp32 的字节数除 bf16 的耗时」；
+README 的两处读数都带形状，不写「提升了 X%」这种没有形状的话。
+
+**本轮新增待办**
+
+1. `triton.autotune` 扫分块，看 fp32 2048³ 那 9% 的差距能不能追平（本轮手写死 64×64×32）。
+2. `_scalar_of` 的 id→下标假设仍未落断言（第三轮就记了）。
+3. 算子表与 `triton_fused_mlp.json` 同属「卡必须空」的产物，重跑前先看 `resource-guard`。
+
+**本轮实际改动**：`benchmarks/gpu_bench.py`（`bytes_softmax(itemsize)` + bf16 行 + 大行归约组）、
+`benchmarks/triton_fused_mlp.py`（新增）、`benchmarks/results/{device_peak.json,gpu_*.{json,md},
+triton_fused_mlp.json}`（重跑）、`README.md`（算子表换成本次运行 + 融合 MLP 一节 + bf16 那格的补注）。
+**未推送。**

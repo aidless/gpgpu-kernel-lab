@@ -61,9 +61,13 @@ def bytes_elementwise(n: int, n_in: int = 2) -> int:
     return (n_in + 1) * n * DTYPE_BYTES
 
 
-def bytes_softmax(rows: int, cols: int) -> int:
-    """归约：读一次写一次（在线 softmax 不落中间数组）。"""
-    return 2 * rows * cols * DTYPE_BYTES
+def bytes_softmax(rows: int, cols: int, itemsize: int = DTYPE_BYTES) -> int:
+    """归约：读一次写一次（在线 softmax 不落中间数组）。
+
+    ``itemsize`` 是元素字节数。fp32 是 4，bf16 是 2——**别拿 fp32 的字节数去除 bf16 的
+    耗时**：那样算出来的带宽会白白多一倍，看着像「指标变好」，其实是口径错。
+    """
+    return 2 * rows * cols * itemsize
 
 
 def bytes_matmul(m: int, k: int, n: int) -> int:
@@ -419,7 +423,7 @@ def main() -> int:
         err = float((out - (x + y)).abs().max())
         record(f"vector_add n={n}", ms, bytes_elementwise(n), 0, err)
 
-    # ---- 2. 行归约：扫宽度 ----
+    # ---- 2. 行归约：扫宽度（fp32 / bf16 双精度列） ----
     for cols in (64, 256, 1024, 4096):
         if args.quick and cols > 256:
             continue
@@ -428,6 +432,30 @@ def main() -> int:
         ms = time_cuda(functools.partial(torch.softmax, x, dim=-1, out=out), args.iters)
         err = float((out - torch.softmax(x, dim=-1)).abs().max())
         record(f"softmax 64x{cols}", ms, bytes_softmax(64, cols), 0, err)
+
+        # bf16：字节数按 2 字节算（见 bytes_softmax 的 docstring）。误差对 fp64 参考量，
+        # 卡的是 bf16 自身的舍入（约 3 位十进制），不是 kernel 的对错。
+        xb, outb = x.bfloat16(), torch.empty(64, cols, dtype=torch.bfloat16, device=dev)
+        ms = time_cuda(functools.partial(torch.softmax, xb, dim=-1, out=outb), args.iters)
+        refb = torch.softmax(x.double(), dim=-1).bfloat16()
+        err = float((outb.float() - refb.float()).abs().max())
+        record(f"softmax bf16 64x{cols}", ms, bytes_softmax(64, cols, 2), 0, err)
+
+    # ---- 2b. 大行归约：64 行那组全贴在启动地板上（8–9 µs），bf16 与 fp32 的差
+    # 只是地板噪声。要判 bf16 到底省不省带宽，得让工作集大到真实读 HBM：
+    # 4096×1024 fp32 = 33.5 MB 读写，按 314.7 GB/s 该 0.107 ms，离地板两个数量级。
+    n_rows, n_cols = 4096, 1024            # 别叫 rows：record() 里的结果列表就叫 rows
+    for itemsize, dtype_name in ((4, "fp32"), (2, "bf16")):
+        xr = torch.randn(n_rows, n_cols, device=dev)
+        if itemsize == 2:
+            xr, outr = xr.bfloat16(), torch.empty(n_rows, n_cols, dtype=torch.bfloat16, device=dev)
+        else:
+            outr = torch.empty(n_rows, n_cols, device=dev)
+        ms = time_cuda(functools.partial(torch.softmax, xr, dim=-1, out=outr), args.iters)
+        refr = torch.softmax(xr.double(), dim=-1).to(xr.dtype)
+        err = float((outr.float() - refr.float()).abs().max())
+        record(f"softmax {dtype_name} {n_rows}x{n_cols}", ms,
+               bytes_softmax(n_rows, n_cols, itemsize), 0, err)
 
     # ---- 3. matmul：fp32 与 fp16 分列，看张量核算力差多少 ----
     mats = [(256, 256, 256)] + ([] if args.quick else [(1024, 1024, 1024), (4096, 4096, 4096)])
