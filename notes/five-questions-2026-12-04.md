@@ -311,3 +311,53 @@ docstring 里的数字全部对齐最终实测、注释写清「跨进程对比�
 `src/gkern/compiler/codegen.py`（`_affine_span`/`_fast_tiles`/`_affine_view`/`_affine_load`/
 `_affine_store` + 放行表接线）、`tests/test_affine_fastpath.py`（新增 14 例）、
 `README.md` + `docs/jd-mapping.md`（测试函数数 153→160、用例数 180→194）。**未 push。**
+
+---
+
+## 8. 第三轮复核（2026-12-04 傍晚）：mask 证明 + 真死代码消除
+
+上一轮的五问把「下一个瓶颈」指成 `add` 24.5% / `const` 7.5% 的逐行解释开销，本轮把
+`add` 与 mask 的 `lt` 一起消掉（profile 里两者合计 75%）。环境：另一会话负载仍在
+（load average 约 20），所有数字是 CPU 口径、同进程交错量法。
+
+**Q1 性能 ×100**：不采纳，但本轮又拿了一档。三臂同进程交错 A/B（原实现 / 仅视图 /
+视图+死代码消除）：`vector_add n=65536` 2.508→0.523 ms（**4.80×**）、`n=262144`
+16.539→4.167 ms（**3.97×**）、`softmax 64×1024` 1.600→0.701 ms（**2.28×**）、
+`scale_gelu n=65536` 3.682→1.198 ms（**3.07×**），合计 41.400→27.938 ms（1.48×）；
+`matmul` 中性（它的 `_fast_tiles` 为空，三臂同路，10–20% 差是噪声）。
+100× 仍然要执行器分层，本轮不动。
+
+**Q2 删一半代码**：不采纳，但确实又少了：抽 `_affine_run` 把视图与 mask 证明共用的
+「首址/步长/跨距」算术收成一处，`_fast_hits` 取代三处重复的「在表里 + 够大」判断，
+`_is_dense_block` 变成 `_affine_span(...) is not None` 的薄包装。净增代码仍大于删除，
+因为新增的是三道保险，不是重复逻辑。
+
+**Q3 边界与漏洞**（这一轮的核心教训，已落成 4 条测试）：**第一版死代码消除是空转的**。
+`_dead_tiles` 把每条指令的 `args` 都当根，等于宣告「什么都可达」；就算修掉这一点也还不够
+——`vector_add` 的 mask 是 `offs < n`，mask 需要 offsets，offsets 于是又被拉活。
+真正的因果是「先证明 mask 恒真，offsets 才死」。另外两条边界是实测撞出来的：
+mask 证明**不能**在视图门槛过不去时也做（小块上多花 18 µs，占 `execute` 的 6%，直接让
+4096 那档慢 9%，故加 `_views_in_use` 早退）；证明为恒真的 mask 不能塞 `True` 哨兵
+（`_align` 读 `.ndim` 会 `AttributeError`），要预置成全真数组。运行时失手（静态判据说连续、
+实际首址越界）时靠 `_fill_missing` 按依赖逆序补算，有专门用例钉住。
+
+**Q4 无限时间重审方案**：同上一轮的结论，但证据更硬了——这一轮两次「先写后量」都发现
+优化方向对、落点错（根集合做错、门槛位置做错），说明**事后推断地址描述本身在制造边角**。
+若重来，应让 IR 在构造 kernel 时就产出 block-pointer 并自带「连续/跨步/收集」标签
+（即上一轮提的 `offset_kind`），而不是在执行器里对仿射做可达性分析。
+
+**Q5 顶级工程师打磨**：放行表与死集合都提到每 chunk 一次；两个 pass 都有早退；docstring
+写清「为什么第一版恒空」而不只写「做了什么」；数字对齐最终三臂结果；新文件 ruff 自检
+仍只有既有的那一条 F401（`ops/__init__.py:15`，本轮未碰）。
+
+**本轮新增待办**
+
+1. `_scalar_of` 的 id→下标假设仍未落断言（上一轮记的，本轮没动）。
+2. 真卡复测仍欠：`device_peak.py` + `gpu_bench.py` 要一张机器安静时的算子表。
+3. 下一个 CPU 侧瓶颈已经是 `store` 与 `load` 本身（profile 里 `add` 62.4%→0），
+   继续提速要么改数据布局（把 float32 分批到 NL 通道一次算），要么上执行器分层。
+
+**本轮实际改动**：`src/gkern/compiler/codegen.py`（`Affine` 视图 + `_affine_run`/
+`_proven_masks`/`_proven_values`/`_dead_tiles`/`_fill_missing`/`_views_in_use` 与两处执行器
+接线）、`tests/test_affine_fastpath.py`（+4 例，共 18 例）、`README.md`（新增「访存快路径」
+一节，含三臂表与三道保险的边界）。**未 push。**

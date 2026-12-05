@@ -93,7 +93,7 @@ src/gkern/
 ├── compiler/       Triton 风格编译栈：这一层回答「为什么能更快」
 │   ├── ir.py         Tile / StoreInstr / Program（线性指令表，Tile.id == 指令下标）
 │   ├── dsl.py        追踪器：arange/load/store/exp/sum/dot/... → IR
-│   ├── codegen.py    numpy 执行器（一维线性地址空间，越界读用 clip+where 兜住）
+│   ├── codegen.py    numpy 执行器（一维线性地址空间；连续 tile 走零拷贝视图，越界读用 clip+where 兜住）
 │   ├── costmodel.py  Cost / analyze：由 IR 的 shape/dtype 推访存与 FLOP，给 roofline 受限判断
 │   └── passes.py     can_fuse / fuse_programs（生产者-消费者融合）、autotune（分块枚举）
 ├── ops/            真实算子：这一层回答「能算对吗」
@@ -103,6 +103,49 @@ src/gkern/
     ├── fx_lower.py    FX 图 → gkern IR 的下沉器（每种失败都给原因）
     └── backend.py     torch.compile(backend="gkern") 的自定义后端
 ```
+
+---
+
+## 访存快路径：把线性地址换成视图（2026-12-04）
+
+执行器原来对每条 `tl.load` 都做「算下标 → `clip` → `buf[safe]` → `where`」。
+把这段逐条计时（monkeypatch `_eval`/`_scatter`）后，n=262144 的 `vector_add` 里
+`load` 占 **54.2%**、`store` 占 **35.3%**，剩下的地址算术只占 7.8%——慢在访存本身。
+
+两条改动：
+
+1. **仿射地址 → 零拷贝视图**。`ir.py` 新增 `Affine`（`const + Σ axis[d]*idx_d + Σ coef*term`）
+   侧表，由 `arange`/`program_id`/整数 `const`/`add`/标量 `mul`/`broadcast`/`expand_dims`
+   推出来；`codegen` 在访存前若判出「整块连续」就用 `np.lib.stride_tricks.as_strided`
+   直接出视图，不再造下标数组。副作用表**不放在 `Tile.attrs` 里**：`passes.py` 拿
+   `repr(attrs)` 做签名、`clone` 时原样搬运旧 id，放进去会在 pass 重编号后静默指错。
+2. **死地址算术消除**。视图路线根本不读 offsets，那些 `program_id → mul → add → arange`
+   本该不算。第一版写了却**一行都没省下来**——因为 mask 是 `offs < n`，它是 offsets 的
+   函数，于是 offsets 又「被需要」了。真正管用的顺序是：先把 `offs < C` 证明恒真
+   （要求仿射首址非负、末址 ≤ C−1、批内首尾相接），mask 死了 offsets 才跟着死。
+
+三道保险，任何一条失手都退回原来的 gather 路径：静态判据（仿射必须是 C 序连续块、
+一次至少 32 KiB，低于它视图反而更慢）、运行时边界（首址非负、末址在界内）、批内
+整块首尾相接。运行时失手时 offsets 已被跳过，靠 `_fill_missing` 按依赖逆序补算回来。
+
+实测（三臂同进程交错 A/B，每模式取最小 20% 样本均值，抵消机器负载漂移）：
+
+| 用例 | 原实现 | 仅视图 | 视图 + 死代码消除 |
+| --- | --- | --- | --- |
+| `vector_add` n=65536 | 2.508 ms | 0.557 ms | **0.523 ms（4.80×）** |
+| `vector_add` n=262144 | 16.539 ms | 6.816 ms | **4.167 ms（3.97×）** |
+| `softmax` 64×1024 | 1.600 ms | 0.796 ms | **0.701 ms（2.28×）** |
+| `scale_gelu` n=65536 | 3.682 ms | 1.266 ms | **1.198 ms（3.07×）** |
+| `matmul` 256³ BK=16 BM=BN=32 | 17.070 ms | 19.285 ms | 21.349 ms（**中性**） |
+
+matmul 那行是中性：分块矩阵乘的 tile 本来就不连续，`_fast_tiles` 直接是空表，
+三臂走同一条路径，10–20% 的差是噪声（把它当「回退」是误读）。小块同理——4096 元素
+那档视图门槛过不去，所以加了 `_views_in_use` 早退，否则两个 pass 要多花 18 µs
+（`execute` 本身才 307 µs），会让小用例慢 9%。
+
+诚实边界：只对「一块连续内存 + 常步长」成立。NCHW 跨通道、转置读、gather 索引
+（`offs` 是任意数组）都走原路径；带 mask 的 store 也不提速——重复地址的写顺序
+会影响结果，只能退回 gather。
 
 ---
 

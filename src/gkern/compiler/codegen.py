@@ -225,24 +225,36 @@ def _execute_grid(program: Program, buffers: Dict[str, np.ndarray]) -> None:
         nb = len(chunk)
         pid_vec = tuple(np.asarray([int(c[a]) for c in chunk], dtype=np.int64)
                         for a in range(ndim))
-        values: Dict[int, np.ndarray] = {}
+        proven = _proven_masks(program, fast, buffers, pid_vec, nb)
+        dead = _dead_tiles(program, fast, nb, proven)   # 视图路线不读的地址算术
+        values: Dict[int, np.ndarray] = _proven_values(program, proven, nb)
         for node in program.instrs:
             if isinstance(node, StoreInstr):
-                _scatter(buffers, node, values, nb, fast)
+                _scatter(program, buffers, node, values, nb, fast, pid_vec)
+            elif isinstance(node, Tile) and node.id in dead:
+                continue
             else:
-                values[node.id] = _eval(node, values, buffers, pid_vec, {}, nb, fast)
+                values[node.id] = _eval(node, values, buffers, pid_vec, {}, nb, fast, program)
 
 
-def _scatter(buffers: Dict[str, np.ndarray], node: StoreInstr,
+def _scatter(program: Program, buffers: Dict[str, np.ndarray], node: StoreInstr,
              values: Dict[int, np.ndarray], nb: int = 0,
-             fast: Optional[Dict[int, tuple]] = None) -> None:
-    """把一块 tile 写回全局内存。``nb > 0`` 表示 offsets/value 带 batch 轴。"""
-    offs = values[node.offsets]
+             fast: Optional[Dict[int, tuple]] = None,
+             pid_coord: tuple = ()) -> None:
+    """把一块 tile 写回全局内存。``nb > 0`` 表示 offsets/value 带 batch 轴。
+
+    顺序是有意的：先试视图直写（不需要 offsets 的值，只要它的静态形状），
+    失手了再回头取 offsets——那条路径上 offsets 可能已经被死代码消除跳过了。
+    """
     val = values[node.value]
     mask = values[node.mask] if node.mask is not None else None
     buf = buffers[node.buffer].reshape(-1)   # GPU 的地址空间是一维的
-    if _affine_store(buf, node, offs, val, mask, values, nb, fast):
+    if _affine_store(buf, program.tile(node.offsets).shape, node, val, mask,
+                     values, nb, fast):
         return
+    if node.offsets not in values:
+        _fill_missing(program, node.offsets, values, buffers, pid_coord, {}, nb, fast)
+    offs = values[node.offsets]
     if nb:
         nd = max(offs.ndim, val.ndim, 0 if mask is None else mask.ndim)
         offs, val = _align(offs, nd), _align(val, nd)
@@ -269,6 +281,9 @@ def _execute_block(program: Program, buffers: Dict[str, np.ndarray],
     }
     if fast is None:                        # 直接调本函数时自己建一份
         fast = _fast_tiles(program, buffers)
+    proven = _proven_masks(program, fast, buffers, pid_coord, 0)
+    dead = _dead_tiles(program, fast, 0, proven)
+    values.update(_proven_values(program, proven, 0))
     for node in program.instrs:
         if isinstance(node, SmemStoreInstr):
             offs = np.asarray(values[node.offsets], dtype=np.int64)
@@ -281,9 +296,11 @@ def _execute_block(program: Program, buffers: Dict[str, np.ndarray],
                                   np.broadcast_to(mask, shape))
             continue
         if isinstance(node, StoreInstr):
-            _scatter(buffers, node, values, 0, fast)
+            _scatter(program, buffers, node, values, 0, fast, pid_coord)
             continue
-        values[node.id] = _eval(node, values, buffers, pid_coord, smem, 0, fast)
+        if isinstance(node, Tile) and node.id in dead:
+            continue
+        values[node.id] = _eval(node, values, buffers, pid_coord, smem, 0, fast, program)
 
 
 def _affine_base(aff: Affine, values: Dict[int, np.ndarray]) -> Optional[np.ndarray]:
@@ -364,6 +381,225 @@ def _fast_tiles(program: Program, buffers: Dict[str, np.ndarray],
     return table
 
 
+def _fast_hits(fast: Optional[Dict[int, tuple]], tid: int, nb: int) -> bool:
+    """这一次执行里，``tid`` 这组 offsets 会不会真的走视图（静态部分）。
+
+    只判两件**能静态判**的事：有没有进放行表、数据量够不够摊平固定开销。
+    运行时那三道保险（基址非负、界内、批内首尾相接）不在判据里——它们要读数据，
+    静态判不了；失手时由 :func:`_fill_missing` 把被跳过的 offsets 现算回来。
+    """
+    entry = fast.get(tid) if fast else None
+    if entry is None:
+        return False
+    _aff, span, itemsize = entry
+    return (span + 1) * (nb or 1) * itemsize >= _MIN_VIEW_BYTES
+
+
+def _views_in_use(program: Program, fast: Optional[Dict[int, tuple]], nb: int) -> bool:
+    """这一次执行里，有没有任何一条访存真的会走视图。
+
+    没有的话，死代码消除与 mask 证明都是白算——实测 4096 元素那档它们要多花 18 µs
+    （execute 本身 307 µs），于是小块上「消除」反而成了开销。判据只扫一遍指令表，
+    大块上第一个 load 就返回 True。
+    """
+    if not fast:
+        return False
+    for node in program.instrs:
+        if isinstance(node, StoreInstr):
+            if _fast_hits(fast, node.offsets, nb):
+                return True
+        elif isinstance(node, Tile) and node.op == "load" and node.args:
+            if _fast_hits(fast, node.args[0], nb):
+                return True
+    return False
+
+
+def _proven_masks(program: Program, fast: Optional[Dict[int, tuple]],
+                  buffers: Dict[str, np.ndarray], pid_coord: tuple, nb: int) -> set:
+    """能**证明**恒真的 mask——于是整条 mask 计算都不必算。
+
+    只认一种可判定的形状：``mask = offsets < C``（``C`` 是整数常量 tile），且这组仿射
+    地址在每个 lane 上满足 ``0 <= off <= C-1``。地址的上下界由 :func:`_affine_run` 给出，
+    ``C`` 从常量 tile 读——两边都是算得死的整数，不含猜测。
+
+    为什么值得证：``vector_add``/``scale_gelu``/``softmax`` 的 mask 全是 ``offs < n``，
+    而 ``offs`` 正是视图路线不再需要的那串地址算术。mask 依赖它，于是地址算术
+    「没人读却必须算」——2026-12-04 的 profile 里 ``add`` 占 62.4%、``lt`` 占 12.4%。
+    证出恒真之后 ``program_id``→``mul``→``add``→``lt`` 整条链一起变成死代码。
+    """
+    if not _views_in_use(program, fast, nb):
+        return set()
+    terms: Dict[int, np.ndarray] = {}
+    for (aff, _span, _isz) in fast.values():
+        for tid, _coef in aff.terms:
+            if tid not in terms:             # 基址项（program_id / 常量）都是叶子指令
+                terms[tid] = _eval(program.instrs[tid], {}, buffers, pid_coord, {}, nb,
+                                   fast, None)
+
+    def proven(offsets_id: int, mask_id) -> bool:
+        if mask_id is None:
+            return False
+        if not _fast_hits(fast, offsets_id, nb):
+            return False                     # 这次本来就不过视图，mask 省不掉
+        node = program.instrs[mask_id]
+        if not isinstance(node, Tile) or node.op not in ("lt", "le") or len(node.args) != 2:
+            return False
+        if node.args[0] != offsets_id:       # 比的是别的值：无从证明
+            return False
+        bound_tile = program.instrs[node.args[1]]
+        if not isinstance(bound_tile, Tile) or bound_tile.op != "const":
+            return False
+        bound = bound_tile.attrs.get("value")
+        if not isinstance(bound, (int, np.integer)):
+            return False
+        aff, _span, _isz = fast[offsets_id]
+        run = _affine_run(aff, program.tile(offsets_id).shape,
+                          _affine_base(aff, terms), nb)
+        if run is None:
+            return False
+        first, step, span = run
+        last = first + step * max(nb - 1, 0) + span
+        limit = int(bound) - 1 if node.op == "lt" else int(bound)
+        return first >= 0 and last <= limit
+
+    out = set()
+    for node in program.instrs:
+        if isinstance(node, StoreInstr):
+            if proven(node.offsets, node.mask):
+                out.add(node.mask)
+        elif isinstance(node, Tile) and node.op == "load" and len(node.args) == 2:
+            if proven(node.args[0], node.args[1]):
+                out.add(node.args[1])
+    return out
+
+
+def _proven_values(program: Program, proven: set, nb: int) -> Dict[int, np.ndarray]:
+    """把「已证明恒真的 mask」预先放成全真数组。
+
+    为什么不干脆放个 ``True`` 哨兵：mask 的消费者（``_align``/广播/``np.where``）
+    都按数组处理，哨兵会在 ``.ndim`` 上炸——而这一步本来就是省算力不是省类型。
+    """
+    out: Dict[int, np.ndarray] = {}
+    for tid in proven:
+        shape = tuple(program.tile(tid).shape)
+        out[tid] = np.ones(((nb,) + shape) if nb else shape, dtype=bool)
+    return out
+
+
+def _dead_tiles(program: Program, fast: Optional[Dict[int, tuple]], nb: int,
+                proven: Optional[set] = None) -> set:
+    """这一次执行里「不必算」的 tile id（走视图的 offsets 及其子表达式）。
+
+    为什么要它：``_eval`` 是按指令顺序逐条算的，而 ``vector_add`` 的地址算术
+    （``program_id`` → ``mul`` → ``add`` → ``arange``）在视图路线里**没人读**，
+    却照样算了一遍 ``(nb, BLOCK)`` 的 int64 数组。2026-12-04 的 profile 里，
+    访存被视图吃掉之后 ``add`` 占 62.4%、``lt`` 占 12.4%——比剩下的 ``load`` 还显眼。
+
+    做法：从「真要有结果的东西」（store）出发做反向可达，但**展开一个 load 时跳过它的
+    offsets**（视图已经不看它了），展开 store 时也跳过（同理）。这正是第一版写错的地方：
+    把所有 tile 的 args 一并当根，等于宣告「什么都可达」，于是死集合恒为空。
+    """
+    if not _views_in_use(program, fast, nb):
+        return set()
+    proven = proven or set()
+
+    def needed(node) -> list:
+        """展开这个节点时，哪些 id 还必须求值。"""
+        if isinstance(node, StoreInstr):
+            out = [node.value]
+            if node.mask is not None and node.mask not in proven:
+                out.append(node.mask)
+            if not _fast_hits(fast, node.offsets, nb):
+                out.append(node.offsets)
+            return out
+        if isinstance(node, SmemStoreInstr):
+            out = [node.offsets, node.value]
+            if node.mask is not None and node.mask not in proven:
+                out.append(node.mask)
+            return out
+        if isinstance(node, Tile) and node.op == "load" and len(node.args) == 2:
+            out = [] if _fast_hits(fast, node.args[0], nb) else [node.args[0]]
+            if node.args[1] not in proven:
+                out.append(node.args[1])
+            return out
+        return [a for a in getattr(node, "args", ()) if isinstance(a, int)]
+
+    # 仿射的运行时基址项（program_id 这类 term）必须算：造视图时 _affine_base 要取值。
+    # 它们都是叶子指令（program_id / const），留下几乎不花钱。
+    terms = [tid for (aff, _span, _isz) in fast.values() for tid, _coef in aff.terms]
+    consumed = {a for node in program.instrs
+                for a in getattr(node, "args", ()) if isinstance(a, int)}
+    # 根：所有写回指令，加上没有下游的孤儿 tile（保守，宁可多算）
+    roots = [n for n in program.instrs
+             if isinstance(n, (StoreInstr, SmemStoreInstr))
+             or (isinstance(n, Tile) and n.id not in consumed)]
+
+    live: set = set()
+    stack = terms + [a for n in roots for a in needed(n) if isinstance(a, int)]
+    while stack:
+        tid = stack.pop()
+        if tid in live:
+            continue
+        live.add(tid)
+        stack.extend(a for a in needed(program.instrs[tid]) if isinstance(a, int))
+    return {n.id for n in program.instrs
+            if isinstance(n, Tile) and n.id not in live}
+
+
+def _fill_missing(program: Program, tid: int, values: Dict[int, np.ndarray],
+                  buffers: Dict[str, np.ndarray], pid_coord: tuple,
+                  smem: Dict[str, SharedMemory], nb: int,
+                  fast: Optional[Dict[int, tuple]]) -> None:
+    """把「被跳过、这一次又真的要用」的 tile 按依赖顺序补算出来。
+
+    为什么需要它：放行表是**静态**判据（轴数 + 连续块），它保证「大形状上几乎一定成」，
+    但运行时还有三道保险会拒绝（基址为负、越界、批内不首尾相接）。拒绝了就得退回
+    gather，而 gather 要 offsets——那些 offsets 已经被 :func:`_dead_tiles` 当死代码跳过。
+    与其把「运行时也一定成」证死（证不出来），不如在这里现算：代价是一次递归，
+    而且只发生在快路径失手的那几个 block 上。
+    """
+    order: list = []
+    stack, seen = [tid], set()
+    while stack:
+        cur = stack.pop()
+        if cur in values or cur in seen:
+            continue
+        seen.add(cur)
+        node = program.instrs[cur]
+        if not isinstance(node, Tile):
+            raise ValueError(f"tile #{cur} 不是纯值指令（{type(node).__name__}），不能补算")
+        order.append(cur)
+        stack.extend(a for a in node.args if isinstance(a, int))
+    for cur in reversed(order):
+        if cur not in values:
+            values[cur] = _eval(program.instrs[cur], values, buffers, pid_coord,
+                                smem, nb, fast, program)
+
+
+def _affine_run(aff: Affine, shape: tuple, base, nb: int) -> Optional[tuple]:
+    """这组仿射地址在内存里排成什么样：``(first, step, span)``。
+
+    ``span`` = 一个 block 覆盖的元素个数减一；``step`` = 相邻 block 基址的步长
+    （单 block 或整批只有一个 block 时为 0）。排不成**连续块**就返回 ``None``。
+
+    抽出来是因为两处要用同一套算术：造视图（:func:`_affine_view`）和证明 mask 恒真
+    （:func:`_proven_masks`）。两处分头实现迟早会漂移成一个放行一个不放行。
+    """
+    if base is None or len(aff.axis) != len(shape):
+        return None
+    if any(c < 0 for c in aff.axis) or not _is_dense_block(aff, shape):
+        return None
+    span = sum(c * (s - 1) for c, s in zip(aff.axis, shape))
+    if not nb:
+        return int(base), 0, span
+    bases = np.ascontiguousarray(
+        np.broadcast_to(np.asarray(base, dtype=np.int64), (nb,)))
+    steps = np.diff(bases)
+    if steps.size and not bool(np.all(steps == steps[0])):
+        return None                          # 基址不等距：整批视图表达不了
+    return int(bases[0]), (int(steps[0]) if steps.size else 0), span
+
+
 def _affine_view(buf: np.ndarray, aff: Affine, shape: tuple, base,
                  nb: int) -> Optional[np.ndarray]:
     """仿射地址 → 零拷贝视图；任何一条不满足就返回 ``None``，调用方退回 gather。
@@ -380,32 +616,20 @@ def _affine_view(buf: np.ndarray, aff: Affine, shape: tuple, base,
     （中性；更早一版「先造视图再判连续性」时亏 6–11%）。matmul 的分块行距等于 K，
     天然不连续，于是自动退回 gather。
     """
-    if base is None or len(aff.axis) != len(shape):
-        return None
-    if any(c < 0 for c in aff.axis) or not _is_dense_block(aff, shape):
-        return None
     itemsize = buf.dtype.itemsize
-    span = sum(c * (s - 1) for c, s in zip(aff.axis, shape))
     n = buf.shape[0]
+    run = _affine_run(aff, shape, base, nb)
+    if run is None:
+        return None
+    first, step, span = run
+    if first < 0 or first + step * max(nb - 1, 0) + span > n - 1:
+        return None
     if nb:
-        bases = np.ascontiguousarray(
-            np.broadcast_to(np.asarray(base, dtype=np.int64), (nb,)))
-        steps = np.diff(bases)
-        if steps.size and not bool(np.all(steps == steps[0])):
-            return None                      # 基址不等距：整批视图表达不了
-        first = int(bases[0])
-        step = int(steps[0]) if steps.size else 0
-        if first < 0 or first + step * (nb - 1) + span > n - 1:
-            return None
-        block = span + 1
-        if steps.size and step != block:
+        if nb > 1 and step != span + 1:
             return None                      # 块间不首尾相接：整批视图不是连续块
         strides = (step * itemsize,) + tuple(c * itemsize for c in aff.axis)
         return np.lib.stride_tricks.as_strided(
             buf[first:], shape=(nb,) + tuple(shape), strides=strides)
-    first = int(base)
-    if first < 0 or first + span > n - 1:
-        return None
     return np.lib.stride_tricks.as_strided(
         buf[first:], shape=tuple(shape),
         strides=tuple(c * itemsize for c in aff.axis))
@@ -419,12 +643,9 @@ def _affine_load(node: Tile, values: Dict[int, np.ndarray], buf: np.ndarray,
     又一趟；这里地址证明在界内之后直接拿 stride 视图，mask 全真时连 ``where`` 都省了
     （视图零拷贝）。语义仍然逐字节一致：越界位置照样替换成 ``other``。
     """
-    entry = fast.get(node.args[0]) if fast else None
-    if entry is None:
+    if not _fast_hits(fast, node.args[0], nb):
         return None
-    aff, span, itemsize = entry
-    if (span + 1) * (nb or 1) * itemsize < _MIN_VIEW_BYTES:
-        return None
+    aff = fast[node.args[0]][0]
     view = _affine_view(buf, aff, node.shape, _affine_base(aff, values), nb)
     if view is None:
         return None
@@ -440,21 +661,21 @@ def _affine_load(node: Tile, values: Dict[int, np.ndarray], buf: np.ndarray,
     return np.where(valid, view, np.asarray(node.attrs.get("other", 0.0), dtype=buf.dtype))
 
 
-def _affine_store(buf: np.ndarray, node: StoreInstr, offs: np.ndarray,
+def _affine_store(buf: np.ndarray, offs_shape: tuple, node: StoreInstr,
                   val: np.ndarray, mask, values: Dict[int, np.ndarray], nb: int,
                   fast: Optional[Dict[int, tuple]]) -> bool:
     """``tl.store`` 的仿射快速路径；返回 True 表示已经写完，调用方直接返回。
 
     只在「mask 全真（或无 mask）」时走视图直写：带 mask 的地址重复（stride 0 的广播轴、
     重叠视图）会让写顺序影响结果，那是有定义的 gather 语义，不能拿视图替换。
+
+    ``offs_shape`` 是 offsets tile 的**静态**形状（``program.tile(id).shape``）：
+    视图路线不需要 offsets 的值，所以这里不接数组——那是死代码消除的前提。
     """
-    entry = fast.get(node.offsets) if fast else None
-    if entry is None:
+    if not _fast_hits(fast, node.offsets, nb):
         return False
-    aff, span, itemsize = entry
-    if (span + 1) * (nb or 1) * itemsize < _MIN_VIEW_BYTES:
-        return False
-    shape = tuple(offs.shape[1:]) if nb else tuple(offs.shape)
+    aff = fast[node.offsets][0]
+    shape = tuple(offs_shape)            # 静态形状本来就是「每个 block」的形状
     if mask is not None and not np.asarray(mask, dtype=bool).all():
         return False
     view = _affine_view(buf, aff, shape, _affine_base(aff, values), nb)
@@ -470,7 +691,8 @@ def _affine_store(buf: np.ndarray, node: StoreInstr, offs: np.ndarray,
 def _eval(node: Tile, values: Dict[int, np.ndarray],
           buffers: Dict[str, np.ndarray], pid_coord: tuple,
           smem: Dict[str, SharedMemory], nb: int = 0,
-          fast: Optional[Dict[int, tuple]] = None) -> np.ndarray:
+          fast: Optional[Dict[int, tuple]] = None,
+          program: Optional[Program] = None) -> np.ndarray:
     """执行一条 IR 指令。
 
     ``nb == 0`` 是逐 block 模式；``nb > 0`` 是整批模式，此时 ``pid_coord`` 是
@@ -498,6 +720,10 @@ def _eval(node: Tile, values: Dict[int, np.ndarray],
         hit = _affine_load(node, values, buf, nb, fast)
         if hit is not None:
             return hit
+        if node.args[0] not in values:
+            if program is None:
+                raise ValueError("offsets 被跳过，但 _eval 没拿到 program，补算不了")
+            _fill_missing(program, node.args[0], values, buffers, pid_coord, smem, nb, fast)
         offs = np.asarray(values[node.args[0]], dtype=np.int64)
         if len(node.args) > 1:
             m = values[node.args[1]]

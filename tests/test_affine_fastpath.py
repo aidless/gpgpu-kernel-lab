@@ -136,3 +136,80 @@ def test_clone_rebuilds_affine_table():
     for tid, (aff, span, itemsize) in table.items():
         assert isinstance(aff, Affine) and span > 0 and itemsize == 4
         assert cloned.tile(tid).op in ("arange", "add")
+
+
+def _run(fn, bufs, scalars, constexprs, grid):
+    """在**深拷贝**上跑一遍，返回 OUT（不改调用方传进来的数组）。"""
+    out = {k: v.copy() for k, v in bufs.items()}
+    prog = _build(fn, bufs, scalars, constexprs, grid)
+    codegen.execute(prog, out)
+    return prog, out
+
+
+def test_dead_tiles_drop_only_address_arithmetic():
+    """死代码集合必须正好是「视图路线不读的那些」地址算术。"""
+    prog, bufs = _vadd(65536)
+    nb = 256
+    fast = codegen._fast_tiles(prog, bufs)
+    assert fast, "vector_add 该走视图"
+    proven = codegen._proven_masks(prog, fast, bufs, (np.arange(nb),), nb)
+    assert proven, "offs < n 在整批都在界内时该被证明恒真"
+    dead = codegen._dead_tiles(prog, fast, nb, proven)
+    offsets_id = next(iter(fast))
+    assert offsets_id in dead, "offsets（arange + pid*BLOCK）不用算了"
+    assert proven <= dead, "证成恒真的 mask 也不用算了"
+    loads = {n.id for n in prog.instrs if getattr(n, "op", None) == "load"}
+    assert loads and not (dead & loads), "load 的结果有人读，不能删"
+
+
+def test_dead_tiles_are_not_evaluated():
+    """DCE 得真的少算，否则只是换个说法。"""
+    prog, bufs = _vadd(65536)
+    real = codegen._eval
+    counts = {}
+
+    def count(on):
+        calls = []
+
+        def spy(node, *a, **kw):
+            calls.append(node.id)
+            return real(node, *a, **kw)
+
+        codegen._eval = spy
+        try:
+            codegen.execute(prog, {k: v.copy() for k, v in bufs.items()})
+        finally:
+            codegen._eval = real
+        counts[on] = len(calls)
+
+    real_tiles = codegen._fast_tiles
+    count("on")
+    codegen._fast_tiles = lambda *a, **kw: {}      # 关掉视图 = 没有 DCE
+    try:
+        count("off")
+    finally:
+        codegen._fast_tiles = real_tiles
+    assert counts["on"] < counts["off"], f"没少算：{counts}"
+
+
+def test_result_is_correct_when_view_declines_at_runtime(monkeypatch):
+    """静态判据放行、运行时三道保险却拒绝时，offsets 必须被补算回来。
+
+    这是 `_fill_missing` 的存在理由：offsets 已经被死代码消除跳过，
+    退回 gather 时没人再算它。
+    """
+    prog, bufs = _vadd(65536)
+    monkeypatch.setattr(codegen, "_affine_view", lambda *a, **kw: None)
+    out = {k: v.copy() for k, v in bufs.items()}
+    codegen.execute(prog, out)
+    assert np.array_equal(out["OUT"], bufs["X"] + bufs["Y"])
+
+
+def test_fill_missing_reproduces_the_same_offsets():
+    """补算出来的 offsets 与手算的逐元素相同（依赖链要自己走完）。"""
+    prog, bufs = _vadd(65536)                    # block=256，一个 block 的 offsets
+    fast = codegen._fast_tiles(prog, bufs)
+    offsets_id = next(iter(fast))
+    got = {}
+    codegen._fill_missing(prog, offsets_id, got, bufs, (3,), {}, 0, fast)
+    assert np.array_equal(got[offsets_id], np.arange(3 * 256, 4 * 256))
