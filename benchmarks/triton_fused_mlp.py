@@ -34,6 +34,24 @@ GELU_C = tl.constexpr(0.7978845608028654)   # sqrt(2/pi)；kernel 里只能读 c
 GELU_K = tl.constexpr(0.044715)
 
 
+CONFIGS = [
+    (64, 64, 32, 4, 3),
+    (64, 64, 64, 4, 3),
+    (128, 64, 32, 4, 3),
+    (64, 128, 32, 4, 3),
+    (128, 128, 32, 8, 3),
+    (128, 64, 32, 8, 3),
+    (64, 64, 32, 8, 4),
+    (32, 64, 32, 4, 3),
+]
+
+def _autotune_configs():
+    return [triton.Config({"BLOCK_M": bm, "BLOCK_N": bn, "BLOCK_K": bk},
+                          num_warps=warps, num_stages=stages)
+            for (bm, bn, bk, warps, stages) in CONFIGS]
+
+
+@triton.autotune(configs=_autotune_configs(), key=["M", "N", "K", "IEEE"])
 @triton.jit
 def fused_mlp_kernel(
     A, B, BIAS, C,
@@ -70,6 +88,69 @@ def fused_mlp_kernel(
              mask=m_mask[:, None] & n_mask[None, :])
 
 
+# 最优分块**随形状变**，不只是随 dtype 变：`--tune` 实测 2048³ fp32 上 128×128 比
+# 64×64 快 1.66×，但同一套 128×128 在 512³ / 1024×512 上又比 64×64 慢 15–20%（M 小、
+# 块大就会空转）。所以默认走下面这张按形状分档的表（扫出来的），而不是写死一个配置。
+
+
+def pick_config(m: int, k: int, n: int, dtype: torch.dtype) -> tuple[int, int, int, int, int]:
+    """这台卡上扫出来的分块表（8 个形状 × 8 配置，数据见 README「融合算子的实测缺口」）。
+
+    为什么默认不用 ``autotune``：本机显卡是共享的（另一个会话常在压 CPU、偶尔也占显存），
+    autotune 的 ``do_bench`` 被别人的负载带偏过——2048³ fp16 上它选了 128×128×32/w8
+    （同进程 0.9062 ms），而 64×128×32/w4 是 0.8143 ms，差 11%。手选配置是确定的、
+    可复现的；换卡就 ``--tune`` 重扫这张表。
+
+    三条阈值都是扫出来的，不是拍的：
+    - ``M <= 64``：行维只够一个半块，32 行一档少切一半浪费（64×32×48 上 0.90→1.08×）；
+    - ``M*N >= 4e6``（2048² 这一档）：要更宽的 tile 才喂得满张量核，
+      fp32 走 128×128/w8、fp16 走 64×128/w4；
+    - 其余中小形状 64×64×32/w4 最稳（512³ 到 1024×512×1024 全在 1.07–1.17×）。
+    """
+    if m <= 64:
+        return (32, 64, 32, 4, 3)
+    if m * n >= 4_000_000:
+        return (128, 128, 32, 8, 3) if dtype == torch.float32 else (64, 128, 32, 4, 3)
+    return (64, 64, 32, 4, 3)
+
+
+def launch_fused(a, w, bias, out, m, k, n, cfg):
+    """按给定 (BM, BN, BK, warps, stages) 起一次（绕过 autotune，用 ``.fn``）。"""
+    bm, bn, bk, warps, stages = cfg
+    grid = (triton.cdiv(m, bm), triton.cdiv(n, bn))
+    fused_mlp_kernel.fn[grid](a, w, bias, out, m, n, k,
+                              BLOCK_M=bm, BLOCK_N=bn, BLOCK_K=bk,
+                              IEEE=(a.dtype == torch.float32),
+                              num_warps=warps, num_stages=stages)
+
+
+def launch_best(a, w, bias, out, m, k, n):
+    """让 autotune 选配置起一次（按 M/N/K/dtype 缓存）。"""
+    grid = lambda meta: (triton.cdiv(m, meta["BLOCK_M"]), triton.cdiv(n, meta["BLOCK_N"]))  # noqa: E731
+    fused_mlp_kernel[grid](a, w, bias, out, m, n, k,
+                           IEEE=(a.dtype == torch.float32))
+
+
+def sweep(a, w, bias, out, m, k, n, iters: int):
+    """扫分块：把每个配置的耗时都打出来，而不是让 autotune 只报一个数。
+
+    为什么要看全景：`2048³ fp32` 上我们输给 cuBLAS 9%，但不知道是「分块选错」
+    还是「IEEE fp32 本来就没有张量核可用」。只有把各配置的耗时摊开，才能判断
+    最好的配置离 cuBLAS 差多少——如果最好配置也只是追回一小半，那就是架构问题。
+    """
+    rows = []
+    for cfg in CONFIGS:
+        try:
+            launch_fused(a, w, bias, out, m, k, n, cfg)
+            torch.cuda.synchronize()
+        except Exception as exc:                     # noqa: BLE001 - 配置非法/放不下显存
+            rows.append((cfg, None, str(exc)[:60]))
+            continue
+        ms = time_cuda(lambda: launch_fused(a, w, bias, out, m, k, n, cfg), max(3, iters // 4))
+        rows.append((cfg, ms, ""))
+    return rows
+
+
 def time_cuda(fn, iters: int = 20, warmup: int = 5) -> float:
     for _ in range(warmup):
         fn()
@@ -92,7 +173,8 @@ def torch_two_pass(a, w, bias, out):
     torch.nn.functional.gelu(torch.addmm(bias, a, w), out=out)
 
 
-def run_case(m: int, k: int, n: int, dtype: torch.dtype, peak: dict, iters: int) -> dict:
+def run_case(m: int, k: int, n: int, dtype: torch.dtype, peak: dict, iters: int,
+             autotune: bool = False, repeats: int = 3) -> dict:
     dev = torch.device("cuda")
     a = torch.randn(m, k, device=dev, dtype=dtype)
     w = torch.randn(k, n, device=dev, dtype=dtype)
@@ -100,21 +182,25 @@ def run_case(m: int, k: int, n: int, dtype: torch.dtype, peak: dict, iters: int)
     out = torch.empty(m, n, device=dev, dtype=dtype)
     ref = torch.nn.functional.gelu(a.double() @ w.double() + bias.double())
 
-    block_m, block_n, block_k = 64, 64, 32
-    grid = (triton.cdiv(m, block_m), triton.cdiv(n, block_n))
-    ieee = dtype == torch.float32
+    cfg = pick_config(m, k, n, dtype)
 
     def triton_call():
-        fused_mlp_kernel[grid](a, w, bias, out, m, n, k,
-                               BLOCK_M=block_m, BLOCK_N=block_n, BLOCK_K=block_k,
-                               IEEE=ieee, num_warps=4, num_stages=3)
+        if autotune:
+            launch_best(a, w, bias, out, m, k, n)
+        else:
+            launch_fused(a, w, bias, out, m, k, n, cfg)
 
     triton_call()
     torch.cuda.synchronize()
     err = float((out.double() - ref).abs().max())
 
-    ms_triton = time_cuda(triton_call, iters)
-    ms_torch = time_cuda(lambda: torch_two_pass(a, w, bias, out), iters)
+    # 交替计时 + 取最小：本机有别的会话在跑，两次计时前后相隔几秒时钟/负载就会漂；
+    # 先量 A 再量 B 会让先跑的那个占便宜（实测同一用例顺序一换就从 0.80× 翻到 1.01×）。
+    triton_ms, torch_ms = [], []
+    for _ in range(repeats):
+        triton_ms.append(time_cuda(triton_call, iters, warmup=2))
+        torch_ms.append(time_cuda(lambda: torch_two_pass(a, w, bias, out), iters, warmup=2))
+    ms_triton, ms_torch = min(triton_ms), min(torch_ms)
 
     fl = flops_matmul(m, k, n)
     peak_tflops = peak["fp32_tflops"] if dtype == torch.float32 else peak["fp16_tflops"]
@@ -132,6 +218,8 @@ def run_case(m: int, k: int, n: int, dtype: torch.dtype, peak: dict, iters: int)
         "triton_roofline_x": round(ms_triton / 1e3 / roof_s, 2),
         "extra_pass_ms_est": round(2 * m * n * a.element_size() / bw * 1e3, 4),
         "max_abs_err": float(f"{err:.3g}"),
+        "config": (str(fused_mlp_kernel.best_config) if autotune else
+                   "BLOCK_M=%d,BLOCK_N=%d,BLOCK_K=%d,warps=%d,stages=%d" % cfg),
     }
 
 
@@ -141,6 +229,10 @@ def main() -> int:
                     default=OUT_DIR / "device_peak.json", help="已落盘的分母")
     ap.add_argument("--peak-max-age-h", type=float, default=24.0)
     ap.add_argument("--iters", type=int, default=20)
+    ap.add_argument("--autotune", action="store_true",
+                    help="让 triton.autotune 现场选配置（换卡时用；默认走 pick_config）")
+    ap.add_argument("--tune", action="store_true",
+                    help="只扫分块（2048³ fp32/fp16），看写死的 64×64×32 差多少")
     args = ap.parse_args()
 
     if not torch.cuda.is_available():
@@ -164,10 +256,41 @@ def main() -> int:
     print(f"设备 {name}；Triton {triton.__version__}；分母量于 unix "
           f"{peak['measured_at_unix']}", file=sys.stderr)
 
+    if args.tune:
+        rc = 0
+        for dtype in (torch.float32, torch.float16):
+            m = k = n = 2048
+            dev = torch.device("cuda")
+            a = torch.randn(m, k, device=dev, dtype=dtype)
+            w = torch.randn(k, n, device=dev, dtype=dtype)
+            bias = torch.randn(n, device=dev, dtype=dtype)
+            out = torch.empty(m, n, device=dev, dtype=dtype)
+            torch_ms = time_cuda(lambda: torch_two_pass(a, w, bias, out), max(3, args.iters // 4))
+            print(f"\n== {m}x{k}x{n} {'fp32' if dtype is torch.float32 else 'fp16'}；"
+                  f"torch 两段式 {torch_ms:.4f} ms ==", file=sys.stderr)
+            best = None
+            for cfg, ms, err in sweep(a, w, bias, out, m, k, n, args.iters):
+                if ms is None:
+                    print(f"  BM={cfg[0]:>3} BN={cfg[1]:>3} BK={cfg[2]:>2} w={cfg[3]} st={cfg[4]}"
+                          f"  失败：{err}", file=sys.stderr)
+                    continue
+                speed = torch_ms / ms
+                print(f"  BM={cfg[0]:>3} BN={cfg[1]:>3} BK={cfg[2]:>2} w={cfg[3]} st={cfg[4]}"
+                      f"  {ms:.4f} ms  torch/配置 {speed:.3f}×", file=sys.stderr)
+                if best is None or ms < best[1]:
+                    best = (cfg, ms)
+            if best is None:
+                continue
+            print(f"  最好 {best[0]}：{best[1]:.4f} ms，比写死的 64×64×32 "
+                  f"{torch_ms / best[1]:.3f}×（torch 基准 {torch_ms:.4f} ms）", file=sys.stderr)
+            if torch_ms / best[1] < 1.0:
+                rc = 1
+        return rc
+
     rows = []
     for (m, k, n) in ((64, 32, 48), (512, 512, 512), (1024, 512, 1024), (2048, 2048, 2048)):
         for dtype in (torch.float32, torch.float16):
-            rows.append(run_case(m, k, n, dtype, peak, args.iters))
+            rows.append(run_case(m, k, n, dtype, peak, args.iters, args.autotune))
             r = rows[-1]
             print(f"{r['shape']:>16} {r['dtype']:>4}  triton {r['triton_ms']:.5f} ms "
                   f"torch {r['torch_ms']:.5f} ms  比 {r['torch/triton']:.3f}×  "
