@@ -61,14 +61,14 @@ cuBLAS 1024³ matmul 结果有限）。唯一仍然缺的是 **CUDA 工具链**�
 ```bash
 cd gpgpu-kernel-lab
 # 方式 A（推荐，避免 PEP 668 externally-managed 报错）：源码直跑，不安装
-PYTHONPATH=src python3 -m pytest            # 218 个用例通过（2026-12-05 实测：构建了 gkern_cpp 时 218 passed / 0 skipped；未构建时 196 passed / 1 skipped）
+PYTHONPATH=src python3 -m pytest            # 222 个用例通过（2026-12-06 实测：构建了 gkern_cpp 时 222 passed / 0 skipped；未构建时 200 passed / 1 skipped）
 PYTHONPATH=src python3 examples/quickstart.py
 PYTHONPATH=src python3 benchmarks/run_benchmarks.py
 
 # 方式 B（正常 venv 内）：editable 安装后直接 pytest
 python3 -m venv .venv && source .venv/bin/activate
 pip install -e ".[dev]"                       # numpy + torch + pytest（可再加 pybind11）
-pytest                                        # 同上 218 个用例（未构建 C++ 扩展时 196 passed / 1 skipped）
+pytest                                        # 同上 222 个用例（未构建 C++ 扩展时 200 passed / 1 skipped）
 ```
 
 2026-11-01 实测：宿主机是 PEP 668 externally-managed（`pip install -e .` 被拒），
@@ -191,6 +191,42 @@ matmul 那行是中性：分块矩阵乘的 tile 本来就不连续，`_fast_til
 读者表必须包含**所有**读者（漏一个，`_fill_missing` 就会拿到已删的值）；
 `tests/test_liveness.py` 用「把 Store 的 offsets/value/mask 从读者表里删掉」和
 「把所有释放提前一条」两个变异做反证——两个都能让测试红。
+
+## 执行计划缓存：把与数据无关的活挪到第一次（2026-12-06）
+
+「用完即扔」把大块（n=262144）修到和手写 numpy 打平（1.00×），可小块
+（n=4096）还差 16.96×。剖开看，600 µs 里有 52 µs 花在**每次 execute 重算同一批
+与数据无关的东西**：放行表、释放表、批大小。它们只依赖指令表和缓冲区的形状/类型。
+
+修法是一张计划缓存 `_PLAN_CACHE`，键 `(id(program), 缓冲区形状/类型)`，值
+`(program, fast, releases, step, dead缓存)`。键里带 `id(program)` 并持有强引用，
+取出时再 `is` 校验一次——这是这个模式唯一的正确性前提。死代码集合按
+`(批大小, 已证明的 mask 集合)` 另存一档，因为整批路径会按 chunk 连算十几次，
+除尾巴外每次的 `proven` 都一样。
+
+顺带两处零风险改动：`_batch_blocks` 里的 `np.prod` 换纯 Python 连乘
+（单次 6.18 µs → 1.66 µs，23 个 tile 就是 130 µs 与 10 µs 的差别）；`_ensure`
+补完前导批轴后若已达目标形状就直接返回，省掉第二次 `broadcast_to`。
+
+同进程逐轮交替（25 轮，p20，括号内是单独隔离该改动时的比值）：
+
+| 用例 | 关 | 开 | 合计倍率 |
+| --- | --- | --- | --- |
+| `scale_gelu` n=4096 | 357.8 µs | 271.1 µs | **1.33×**（计划缓存 1.26×） |
+| `scale_gelu` n=16384 | 428.9 µs | 344.5 µs | **1.21×**（1.23×） |
+| `scale_gelu` n=65536 | 649.6 µs | 556.0 µs | **1.15×**（1.13×） |
+| `scale_gelu` n=262144 | 1635.9 µs | 1462.1 µs | 1.10× |
+| `vector_add` n=4096 | 240.0 µs | 201.9 µs | **1.14×** |
+| `vector_add` n=65536 | 312.9 µs | 278.5 µs | 1.11× |
+| `vector_add` n=262144 | 377.9 µs | 344.7 µs | 1.11× |
+
+**收益随尺寸下降**：大块早就被带宽/算力绑死，缓存省的是固定成本。所以这张表
+也解释了这个仓此后的方向——单核 numpy 执行器在 262144 上已经没有空间，剩下的
+只有「小 kernel 的固定成本」与「换执行后端」两条路。
+
+缓存有一个必须写在文档里的副作用：它**不会**察觉你在外面 monkeypatch 了判据
+函数。测试里换实现前后要调 `codegen.clear_plan_cache()`——`tests/test_affine_fastpath.py`
+的死代码用例正因为没调而红过一次（`没少算：{'on': 5, 'off': 5}`）。
 
 ---
 
@@ -618,14 +654,14 @@ addmm 写一遍 `C`、gelu 再读一遍写一遍——多出来的 `2·M·N·4` 
 ## 测试与自检闸
 
 ```bash
-PYTHONPATH=src python3 -m pytest              # 218 passed（2026-12-05 实测：构建了 gkern_cpp，0 skipped）
+PYTHONPATH=src python3 -m pytest              # 222 passed（2026-12-06 实测：构建了 gkern_cpp，0 skipped）
 PYTHONPATH=src python3 scripts/verify_numbers.py            # 重算文档里每个数字
 PYTHONPATH=src python3 scripts/verify_numbers.py --selftest # 证明这个闸会红
 ```
 
-仓库现有 **182 个测试函数**，pytest 收集 **218 条用例**（2026-12-05 实测：构建了
-C++ 扩展时 218 passed / 0 skipped；临时移走 `src/gkern_cpp*.so` 再跑同一套件是
-196 passed / 1 skipped，差的 22 条正是 `tests/test_cpp_kernels.py`）。这个「函数个数」被 `verify_numbers.py` 当断言盯着——
+仓库现有 **186 个测试函数**，pytest 收集 **222 条用例**（2026-12-06 实测：构建了
+C++ 扩展时 222 passed / 0 skipped；临时移走 `src/gkern_cpp*.so` 再跑同一套件是
+200 passed / 1 skipped，差的 22 条正是 `tests/test_cpp_kernels.py`）。这个「函数个数」被 `verify_numbers.py` 当断言盯着——
 用例数会随可选扩展变，函数个数不会，所以拿它做机器无关的文档闸。
 
 `scripts/verify_numbers.py` 是「文档数字会漂移」这个问题的可执行对策：它把

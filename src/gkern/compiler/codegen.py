@@ -115,7 +115,7 @@ def execute(program: Program, buffers: Dict[str, np.ndarray],
         _execute_grid(program, buffers)
     else:
         st = stats if stats is not None else MemoryStats()
-        fast = _fast_tiles(program, buffers)     # 与 block 无关，整轮只算一次
+        fast = _plan(program, buffers)[1]        # 与 block 无关，整轮（且跨执行）只算一次
         for pid_coord in _grid_offsets(program.grid):
             _execute_block(program, buffers, pid_coord, st, fast)
     return {name: buffers[name] for name in program.outputs}
@@ -178,10 +178,26 @@ def _can_batch(program: Program) -> bool:
                for node in program.instrs if isinstance(node, Tile))
 
 
+def _numel(shape) -> int:
+    """``math.prod(shape)`` 的等价物，不碰 numpy。
+
+    这里刻意不用 ``np.prod``：它每次调用要先做 ufunc 分派再转标量，
+    单次 6.2 µs（本机实测，``math.prod`` 是 1.7 µs）。一条 24 条指令的
+    kernel 有 23 个 tile，逐 tile 调一次就是 ~130 µs —— 小 kernel 上这
+    一项独占 execute 的 10.9%（见 notes/five-questions-2026-12-04.md 第 16 节）。
+    """
+    n = 1
+    for d in shape:
+        n *= int(d)
+    return n
+
+
 def _batch_blocks(program: Program) -> int:
     """按「每个 block 的中间值字节数」反推一批能放几个 block。"""
-    per_block = sum(max(1, int(np.prod(node.shape))) * 8
-                    for node in program.instrs if isinstance(node, Tile))
+    per_block = 0
+    for node in program.instrs:
+        if isinstance(node, Tile):
+            per_block += max(1, _numel(node.shape)) * 8
     return max(1, _GRID_BATCH_BYTES // max(per_block, 1))
 
 
@@ -212,6 +228,8 @@ def _ensure(res: np.ndarray, ir_shape: tuple, nb: int) -> np.ndarray:
         return res
     if res.ndim == len(target) - 1:          # 与 pid 无关的指令：补前导 batch 轴
         res = np.broadcast_to(res, (nb,) + res.shape)
+        if res.shape == target:              # 补完就到目标了：别再做第二次广播
+            return res
     return np.broadcast_to(_align(res, len(target)), target)
 
 
@@ -275,19 +293,78 @@ def _release(values: Dict[int, np.ndarray], releases: tuple, index: int,
             values.pop(tid, None)
 
 
+#: 执行计划缓存：``(id(program), 缓冲区形状/类型) -> (program, fast, releases, step, dead缓存)``。
+#:
+#: 放行表、释放表、批大小这三样只依赖 program 的指令表和缓冲区的**形状/类型**，
+#: 与「这一次的数据内容」无关，却被每次 execute 从头算一遍。2026-12-06 实测它们在
+#: 4096 元素那档合计 52 µs（execute 全程 600 µs）——小块上这条固定成本最扎眼。
+#:
+#: 键里带 ``id(program)`` 并**持有 program 的强引用**，所以 id 在缓存存活期间不会被回收复用；
+#: 取出时再 ``is`` 校验一次，是这个模式唯一的正确性前提。
+_PLAN_CACHE: Dict[tuple, tuple] = {}
+_PLAN_CACHE_MAX = 32
+
+
+def _buffer_signature(buffers: Dict[str, np.ndarray]) -> tuple:
+    """缓冲区的形状与类型——放行表和批大小只依赖它，不依赖里面装了什么。"""
+    return tuple((name, buffers[name].shape, buffers[name].dtype.str)
+                 for name in sorted(buffers))
+
+
+def _plan(program: Program, buffers: Dict[str, np.ndarray]) -> tuple:
+    """取（或建）这次执行的计划：``(program, fast, releases, step, dead缓存)``。"""
+    key = (id(program), _buffer_signature(buffers))
+    hit = _PLAN_CACHE.get(key)
+    if hit is not None and hit[0] is program:
+        return hit
+    fast = _fast_tiles(program, buffers)
+    _last_use_map, releases = _last_use(program, fast)   # 前者只给测试/调试用
+    plan = (program, fast, releases, _batch_blocks(program), {})
+    if len(_PLAN_CACHE) >= _PLAN_CACHE_MAX:
+        _PLAN_CACHE.pop(next(iter(_PLAN_CACHE)))
+    _PLAN_CACHE[key] = plan
+    return plan
+
+
+def clear_plan_cache() -> None:
+    """丢掉执行计划缓存。改过 program 的指令表、或换了判据实现之后必须调它。
+
+    缓存键是 ``(id(program), 缓冲区形状/类型)``——它能保证「同样的 program 与同样的
+    缓冲区布局算出来的计划一样」，但**不会**察觉你在外面 monkeypatch 了判据函数
+    （测试就是这么干的）。所以测试里换实现前后要显式清一次。
+    """
+    _PLAN_CACHE.clear()
+
+
+def _dead_for(plan: tuple, program: Program, nb: int, proven: set) -> set:
+    """死代码集合按「(批大小, 已证明的 mask 集合)」缓存。
+
+    死集合只由指令表、放行表、nb 和 proven 决定，四者都是离散的；逐 chunk 重算时
+    整批路径会连算十几次，而除尾巴之外每次的 proven 都一模一样。实测 53 µs/次。
+    """
+    cache = plan[4]
+    key = (nb, frozenset(proven))
+    hit = cache.get(key)
+    if hit is None:
+        hit = _dead_tiles(program, plan[1], nb, proven)
+        if len(cache) >= 64:
+            cache.clear()
+        cache[key] = hit
+    return hit
+
+
 def _execute_grid(program: Program, buffers: Dict[str, np.ndarray]) -> None:
     pids = list(_grid_offsets(program.grid))
     ndim = len(tuple(program.grid))
-    step = _batch_blocks(program)
-    fast = _fast_tiles(program, buffers)      # 判据只算一遍，逐条指令只剩字典查找
-    _last_use_map, releases = _last_use(program, fast)   # 前者只给测试/调试用
+    plan = _plan(program, buffers)
+    fast, releases, step = plan[1], plan[2], plan[3]
     for start in range(0, len(pids), step):
         chunk = pids[start:start + step]
         nb = len(chunk)
         pid_vec = tuple(np.asarray([int(c[a]) for c in chunk], dtype=np.int64)
                         for a in range(ndim))
         proven = _proven_masks(program, fast, buffers, pid_vec, nb)
-        dead = _dead_tiles(program, fast, nb, proven)   # 视图路线不读的地址算术
+        dead = _dead_for(plan, program, nb, proven)   # 视图路线不读的地址算术
         values: Dict[int, np.ndarray] = _proven_values(program, proven, nb)
         for index, node in enumerate(program.instrs):
             if isinstance(node, StoreInstr):
@@ -296,7 +373,11 @@ def _execute_grid(program: Program, buffers: Dict[str, np.ndarray]) -> None:
                 continue
             else:
                 values[node.id] = _eval(node, values, buffers, pid_vec, {}, nb, fast, program)
-            _release(values, releases, index, proven)
+            rel = releases[index]                 # 内联 _release：每条指令一次函数调用也值 2 µs
+            if rel:
+                for tid in rel:
+                    if tid not in proven:
+                        values.pop(tid, None)
 
 
 def _scatter(program: Program, buffers: Dict[str, np.ndarray], node: StoreInstr,

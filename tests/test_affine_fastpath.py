@@ -176,6 +176,7 @@ def test_dead_tiles_are_not_evaluated():
             return real(node, *a, **kw)
 
         codegen._eval = spy
+        codegen.clear_plan_cache()      # 计划缓存会保住上一次的放行表，改判据后必须清
         try:
             codegen.execute(prog, {k: v.copy() for k, v in bufs.items()})
         finally:
