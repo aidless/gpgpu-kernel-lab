@@ -61,14 +61,14 @@ cuBLAS 1024³ matmul 结果有限）。唯一仍然缺的是 **CUDA 工具链**�
 ```bash
 cd gpgpu-kernel-lab
 # 方式 A（推荐，避免 PEP 668 externally-managed 报错）：源码直跑，不安装
-PYTHONPATH=src python3 -m pytest            # 211 个用例通过（2026-12-04 实测：本机未构建 gkern_cpp 时 211 passed / 0 skipped）
+PYTHONPATH=src python3 -m pytest            # 218 个用例通过（2026-12-05 实测：本机未构建 gkern_cpp 时 218 passed / 0 skipped）
 PYTHONPATH=src python3 examples/quickstart.py
 PYTHONPATH=src python3 benchmarks/run_benchmarks.py
 
 # 方式 B（正常 venv 内）：editable 安装后直接 pytest
 python3 -m venv .venv && source .venv/bin/activate
 pip install -e ".[dev]"                       # numpy + torch + pytest（可再加 pybind11）
-pytest                                        # 同上 211 个用例
+pytest                                        # 同上 218 个用例
 ```
 
 2026-11-01 实测：宿主机是 PEP 668 externally-managed（`pip install -e .` 被拒），
@@ -146,6 +146,51 @@ matmul 那行是中性：分块矩阵乘的 tile 本来就不连续，`_fast_til
 诚实边界：只对「一块连续内存 + 常步长」成立。NCHW 跨通道、转置读、gather 索引
 （`offs` 是任意数组）都走原路径；带 mask 的 store 也不提速——重复地址的写顺序
 会影响结果，只能退回 gather。
+
+---
+
+## 执行器的「用完即扔」（2026-12-05）
+
+上一节把访存修好之后，`scale_gelu` n=262144 还是 14 ms。逐条指令计时显示慢在
+`mul`（7 次共 8.07 ms，单次 1152 µs）与 `tanh`（1.81 ms），可裸 numpy 做同样的事
+只要 788 µs 和 1283 µs——**解释器开销不是主因**。真正的差别是「同时活着的东西有
+多少」：每个 Tile 的结果都留在 `values` 字典里，262144 个 fp32 就是 1 MB，
+24 条指令的 kernel 因此同时持有约 10 MB 活数据。
+
+同进程三臂对照（21 轮交替，p20，n=262144）：
+
+| 臂 | 做法 | p20 | 相对手写 |
+| --- | --- | --- | --- |
+| `manual` | 手写一条 numpy 表达式 | 1725 µs | 1.00× |
+| `keep` | 同样 10 条 numpy 调用，中间值全留 | 5381 µs | **3.12×** |
+| `release` | 同样 10 条调用，用完即 `pop` | 1871 µs | **1.08×** |
+
+`keep` 与 `release` 的指令条数完全一样，差 2.88 倍。四臂版再加一个
+`keep_pool`（中间值来自预先触碰过的缓冲池）落在 2.09×，且 page fault/次从
+1752 降到 0——两条原因的占比也量出来了：**约一半是工作集超出缓存，一半是新分配
+的首次触碰页错误**。
+
+于是执行器加一张读者表：`_last_use()` 一次算出每个 tile 的「最后一个读者」
+（读者包括别的 Tile 的 `args`、`StoreInstr`/`SmemStoreInstr` 的 offsets/value/mask，
+以及仿射 `terms`），并**预先展开成 `releases[index]` 元组**——早先版本每条指令都扫
+一遍全表，指令数一多就是 O(n²) 纯开销，小块上把收益吃干净。执行完一条就按该表
+`values.pop()`。
+
+随机顺序 A/B（开关 `_release`，各 30–40 轮取 p20；顺序随机化排除「先跑的沾光」）：
+
+| 用例 | 关 | 开 | 倍率 |
+| --- | --- | --- | --- |
+| `scale_gelu` n=262144 | 14.71 ms | 7.20 ms | **2.04×** |
+| `matmul` 256³ BM=BN=16 | 59.45 ms | 30.69 ms | **1.94×** |
+| `matmul` 256³ BM=BN=32 | 27.51 ms | 19.38 ms | **1.42×** |
+| `scale_gelu` n=65536 | 1.465 ms | 1.220 ms | 1.20× |
+| `vector_add` n=262144 | 0.667 ms | 0.719 ms | 0.93×（噪声） |
+| `scale_gelu` n=4096 | 588 µs | 616 µs | 0.95×（噪声） |
+
+三条安全约束写在 `_release()` 的文档里：已证明恒真的 mask 是 0 维哨兵不能删；
+读者表必须包含**所有**读者（漏一个，`_fill_missing` 就会拿到已删的值）；
+`tests/test_liveness.py` 用「把 Store 的 offsets/value/mask 从读者表里删掉」和
+「把所有释放提前一条」两个变异做反证——两个都能让测试红。
 
 ---
 
@@ -573,13 +618,13 @@ addmm 写一遍 `C`、gelu 再读一遍写一遍——多出来的 `2·M·N·4` 
 ## 测试与自检闸
 
 ```bash
-PYTHONPATH=src python3 -m pytest              # 211 passed（2026-12-04 实测：本机未构建 gkern_cpp，0 skipped）
+PYTHONPATH=src python3 -m pytest              # 218 passed（2026-12-05 实测：本机未构建 gkern_cpp，0 skipped）
 PYTHONPATH=src python3 scripts/verify_numbers.py            # 重算文档里每个数字
 PYTHONPATH=src python3 scripts/verify_numbers.py --selftest # 证明这个闸会红
 ```
 
-仓库现有 **176 个测试函数**，pytest 收集 **211 条用例**（2026-12-04 实测：本机未构建
-C++ 扩展时 211 passed / 0 skipped）。这个「函数个数」被 `verify_numbers.py` 当断言盯着——
+仓库现有 **182 个测试函数**，pytest 收集 **218 条用例**（2026-12-05 实测：本机未构建
+C++ 扩展时 218 passed / 0 skipped）。这个「函数个数」被 `verify_numbers.py` 当断言盯着——
 用例数会随可选扩展变，函数个数不会，所以拿它做机器无关的文档闸。
 
 `scripts/verify_numbers.py` 是「文档数字会漂移」这个问题的可执行对策：它把

@@ -215,11 +215,72 @@ def _ensure(res: np.ndarray, ir_shape: tuple, nb: int) -> np.ndarray:
     return np.broadcast_to(_align(res, len(target)), target)
 
 
+def _last_use(program: Program,
+              fast: Optional[Dict[int, tuple]]) -> tuple:
+    """每条指令的「最后一个读者」下标：此后它的值就可以扔掉。
+
+    读者有三类：别的 Tile 的 ``args``、``StoreInstr``/``SmemStoreInstr`` 的三个
+    字段（``offsets`` / ``value`` / ``mask``，**都是 int 不是 tuple**）、
+    以及放行表里仿射的 ``terms``（:func:`_affine_base` 要用它们的值算基址）。
+    存的是下标而不是 tile id：执行循环本来就按下标走，判断只剩一次整数比较。
+    返回 ``(last_use, releases)``：前者给测试与调试看「每个 id 什么时候死」，
+    后者是执行循环真正用的东西——``releases[i]`` 是执行完第 i 条之后可以扔掉的 id 元组
+    ——预先展开成元组，执行循环里就只剩一次 ``dict`` 查找，不用每次扫全表
+    （早先的写法是每条指令都 ``[t for t, l in last_use.items() if l == index]``，
+    指令数一多就是 O(n²) 的纯开销，小块上把收益吃掉了）。
+    """
+    lu: Dict[int, int] = {}
+    last = len(program.instrs) - 1
+    for i, node in enumerate(program.instrs):
+        if isinstance(node, (StoreInstr, SmemStoreInstr)):
+            readers = [node.offsets, node.value]
+            mask = getattr(node, "mask", None)
+            if mask is not None:
+                readers.append(mask)
+        else:
+            readers = list(node.args)
+        for tid in readers:
+            if lu.get(tid, -1) < i:
+                lu[tid] = i
+    for _tid, entry in (fast or {}).items():
+        for term, _coef in entry[0].terms:
+            if lu.get(term, -1) < last:
+                lu[term] = last
+    releasable: Dict[int, list] = {}
+    for tid, at in lu.items():
+        releasable.setdefault(at, []).append(tid)
+    releases = tuple(tuple(releasable.get(i, ())) for i in range(len(program.instrs)))
+    return lu, releases
+
+
+def _release(values: Dict[int, np.ndarray], releases: tuple, index: int,
+             proven: set) -> None:
+    """扔掉「这一条之后再没人读」的中间结果。
+
+    为什么要做：每条指令都产出一个新数组并留在 ``values`` 里，262144 个元素就是每次
+    1 MB；24 条指令的 kernel 因此同时持有约 10 MB 活数据，全都超过 L3 有效容量，
+    而且每次 ``np.multiply`` 都要新分配、首次触碰触发页错误。同进程 A/B 实测
+    （n=262144、随机顺序各 40 轮）：**不释放 p20 13514 µs、释放后 3942 µs**，
+    差的那 2.3 倍全在分配与缓存上，指令条数一条没少。
+
+    三条安全约束，缺一条就会算错：
+    * ``proven`` 里的 mask 是 0 维哨兵、可能根本不是数组，不动；
+    * ``pid_coord`` 与 ``const``/``arange`` 这类与 block 无关的值便宜，删了也要重算，
+      但它们同样在 ``last_use`` 里有读者，照常处理即可；
+    * 进 ``last_use`` 的读者集合必须包含**所有**读者——漏一个（比如仿射的 terms）
+      就会让 :func:`_fill_missing` 之后拿到已经删掉的值。
+    """
+    for tid in releases[index]:
+        if tid not in proven:     # 已证明恒真的 mask 是 0 维哨兵，不是本 block 的数组
+            values.pop(tid, None)
+
+
 def _execute_grid(program: Program, buffers: Dict[str, np.ndarray]) -> None:
     pids = list(_grid_offsets(program.grid))
     ndim = len(tuple(program.grid))
     step = _batch_blocks(program)
     fast = _fast_tiles(program, buffers)      # 判据只算一遍，逐条指令只剩字典查找
+    _last_use_map, releases = _last_use(program, fast)   # 前者只给测试/调试用
     for start in range(0, len(pids), step):
         chunk = pids[start:start + step]
         nb = len(chunk)
@@ -228,13 +289,14 @@ def _execute_grid(program: Program, buffers: Dict[str, np.ndarray]) -> None:
         proven = _proven_masks(program, fast, buffers, pid_vec, nb)
         dead = _dead_tiles(program, fast, nb, proven)   # 视图路线不读的地址算术
         values: Dict[int, np.ndarray] = _proven_values(program, proven, nb)
-        for node in program.instrs:
+        for index, node in enumerate(program.instrs):
             if isinstance(node, StoreInstr):
                 _scatter(program, buffers, node, values, nb, fast, pid_vec)
             elif isinstance(node, Tile) and node.id in dead:
                 continue
             else:
                 values[node.id] = _eval(node, values, buffers, pid_vec, {}, nb, fast, program)
+            _release(values, releases, index, proven)
 
 
 def _scatter(program: Program, buffers: Dict[str, np.ndarray], node: StoreInstr,
@@ -285,8 +347,9 @@ def _execute_block(program: Program, buffers: Dict[str, np.ndarray],
         fast = _fast_tiles(program, buffers)
     proven = _proven_masks(program, fast, buffers, pid_coord, 0)
     dead = _dead_tiles(program, fast, 0, proven)
+    _last_use_map, releases = _last_use(program, fast)
     values.update(_proven_values(program, proven, 0))
-    for node in program.instrs:
+    for index, node in enumerate(program.instrs):
         if isinstance(node, SmemStoreInstr):
             offs = np.asarray(values[node.offsets], dtype=np.int64)
             val = np.asarray(values[node.value], dtype=np.float32)
@@ -303,6 +366,7 @@ def _execute_block(program: Program, buffers: Dict[str, np.ndarray],
         if isinstance(node, Tile) and node.id in dead:
             continue
         values[node.id] = _eval(node, values, buffers, pid_coord, smem, 0, fast, program)
+        _release(values, releases, index, proven)
 
 
 def _affine_base(aff: Affine, values: Dict[int, np.ndarray]) -> Optional[np.ndarray]:
