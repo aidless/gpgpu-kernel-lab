@@ -746,3 +746,81 @@ numpy 造 ndarray 的固定成本），20 条指令就是 130 µs。也就是说
 内部可比。测试用例总数 218 是「构建了 C++ 扩展」的口径，移走 `.so` 后是 196 passed /
 1 skipped——`2ba5278` 已把 README 写清楚，`verify_numbers.py` 的 `doc_test_count`
 只数函数个数（182），抓不到这种「有条件写成无条件」的口径错。
+
+## 第 16 节：剩下的是「固定成本」，不是「解释器开销」（2026-12-06，复核 8adb0f1）
+
+**一 问题是什么**
+
+第 15 节把「一条指令固定成本 10–16 µs」这个解释否掉了，但没说清剩下的差距在哪。
+本轮要回答：n=4096 那档对 `scale_gelu` 仍是 16.96×，这 16 倍是谁的。
+
+答案：**是每次 execute 都要重算一遍、但和数据内容无关的那几样东西。**
+放行表、释放表、批大小、死代码集合，四者只依赖指令表与缓冲区的形状/类型。
+第 15 节把它们算进「run() 之外」，其实它们都在 run() 之内。
+
+**二 基线（改动前，同机同进程）**
+
+`PYTHONPATH=src python3 -m pytest --ignore=tests/test_repo_hygiene.py` → 218 passed（2f67b6f）。
+小块排他画像（`/tmp/prof_small.py`，n=4096，total 1192 µs）：`_eval` 205.04 µs（17.2%）、
+`_ensure` 140.46（11.8%）、`_batch_blocks` 129.56（10.9%）、`_operands` 83.76、`_align` 62.11。
+单独量 `cg._batch_blocks(prog)`：**129.08 µs/次**（`/tmp/bb.py`，200 次取 p20）。
+
+**三 改了什么（`src/gkern/compiler/codegen.py`，commit 8adb0f1）**
+
+1. `_batch_blocks` 里的 `int(np.prod(node.shape))` 换成纯 Python 连乘 `_numel(shape)`。
+   单次 `np.prod((256,))` = 6.182 µs、`math.prod` = 1.659 µs，23 个 Tile 差 130 µs。
+   实测 `_batch_blocks` 73.02 → 12.62 µs（`/tmp/ab_bb.py`，30 轮交替）。
+2. `_ensure` 补完前导批轴后若 `res.shape == target` 直接返回，省掉第二次 `broadcast_to`。
+3. `_PLAN_CACHE`：键 `(id(program), 缓冲区形状/类型)`，值
+   `(program, fast, releases, step, dead缓存)`；取出时 `hit[0] is program` 再校验一次
+   （键里带 id 会回收复用，这是唯一的正确性前提）。死代码集合按 `(nb, frozenset(proven))`
+   另存一档——整批路径按 chunk 连算十几次，除尾巴外 proven 全同。
+4. `_release` 在热循环里内联（每条指令一次函数调用值 2 µs）。
+
+**四 收益（同进程逐轮交替 25 轮取 p20；括号内为单独隔离该改动的比值）**
+
+| 用例 | 关 | 开 | 合计 |
+| --- | --- | --- | --- |
+| `scale_gelu` n=4096 | 357.8 µs | 271.1 µs | **1.33×**（计划缓存 1.26×、`_ensure` 1.07×） |
+| `scale_gelu` n=16384 | 428.9 µs | 344.5 µs | **1.21×**（1.23×、1.07×） |
+| `scale_gelu` n=65536 | 649.6 µs | 556.0 µs | **1.15×**（1.13×、1.06×） |
+| `scale_gelu` n=262144 | 1635.9 µs | 1462.1 µs | 1.10× |
+| `vector_add` n=4096 | 240.0 µs | 201.9 µs | **1.14×** |
+| `vector_add` n=65536 | 312.9 µs | 278.5 µs | 1.11× |
+| `vector_add` n=262144 | 377.9 µs | 344.7 µs | 1.11× |
+
+**收益随尺寸下降**：大块早被带宽绑死，缓存省的是固定成本。这也解释了本仓此后的方向——
+单核 numpy 执行器在 262144 上已与手写 numpy 打平（1.00×，第 15 节），剩下只有
+「小 kernel 的固定成本」与「换执行后端」两条路。
+
+**五 边界与踩坑**
+
+- **缓存察觉不到 monkeypatch**：`tests/test_affine_fastpath.py::test_dead_tiles_are_not_evaluated`
+  红过一次（`AssertionError: 没少算：{'on': 5, 'off': 5}`），因为计划缓存把上一次的放行表
+  留住了。修法是新增 `clear_plan_cache()` 并在换实现处显式调用，同时把这条约束写进
+  `_plan`/`clear_plan_cache` 的 docstring。
+- **`_numel` 不是 `math.prod` 的重复**：`math.prod` 对 tuple 也要走一遍迭代器协议，实测
+  两者差 0.1 µs 以内；选纯 Python 是为了不新增 import 且保持 shape 为 numpy int 时也安全。
+- 新增 `tests/test_plan_cache.py` 四条：同 program 同形状命中同一对象、换缓冲区形状必重建、
+  冷热结果逐元素相同、死集合按 `(nb, proven)` 缓存且 proven 变了要重算。
+- 全套：**222 passed**（构建了 `gkern_cpp`）／**200 passed + 1 skipped**（移走 `.so`）；
+  `eval/run_cases.py` 20/20；`scripts/verify_numbers.py` 全部数字复算通过。
+- 本轮**没有**动 `_operands`/`_align`（每条指令重新对齐）——它们现在是小块剩余的最大一项，
+  但改法要动 `_eval` 的操作数协议，属独立一轮。
+
+**三问答复（按 AGENTS 24A）**
+
+- **X**：小块还剩的 16.96× 里，这一轮拿回 1.33×；剩下的主要是「每条指令都重新 `_align`
+  一遍操作数」与「`_eval` 分派」。
+- **Y**：该不该继续抠小块？**该，但只剩一次机会**——`_operands`/`_align` 合并后若仍旧
+  是每指令一次版本化，收益会在 1.2–1.4× 见顶；再往下必须换执行后端（Numba/C++ 扩展/直接把
+  整块 kernel 编译成一条表达式），那是另一个数量级的工程。
+- **Z（可顺带做）**：
+  1. **操作数对齐合并**：判据＝n=4096 上 `_operands`+`_align` 合计从 134 µs 降到 <50 µs，
+     且 222 条测试全绿；预期端到端再 1.1–1.2×；成本约 3 小时。
+  2. **表达式融合（elementwise 链编译成一条 numpy 表达式）**：判据＝`scale_gelu` n=4096
+     从 271 µs 降到 <120 µs（对第 15 节手写 8 条 numpy 的 25.7 µs 地板留 4× 余量）；
+     预期 2×以上，但要处理 `load`/`store`/mask 与 `_fill_missing` 的交互；成本约 1.5 天。
+  3. **bf16 softmax 那一格的真卡数字**：判据＝`benchmarks/gpu_bench.py` 出一行 bf16
+     `4096×1024` 的 GB/s 与占实测峰值百分比；预期 88–92%（fp32 同形状实测 97.8%）；
+     成本约 20 分钟（需 GPU 空闲以避开时钟爬升）。
