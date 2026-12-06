@@ -61,14 +61,14 @@ cuBLAS 1024³ matmul 结果有限）。唯一仍然缺的是 **CUDA 工具链**�
 ```bash
 cd gpgpu-kernel-lab
 # 方式 A（推荐，避免 PEP 668 externally-managed 报错）：源码直跑，不安装
-PYTHONPATH=src python3 -m pytest            # 222 个用例通过（2026-12-06 实测：构建了 gkern_cpp 时 222 passed / 0 skipped；未构建时 200 passed / 1 skipped）
+PYTHONPATH=src python3 -m pytest            # 225 个用例通过（2026-12-06 实测：构建了 gkern_cpp 时 225 passed / 0 skipped；未构建时 203 passed / 1 skipped）
 PYTHONPATH=src python3 examples/quickstart.py
 PYTHONPATH=src python3 benchmarks/run_benchmarks.py
 
 # 方式 B（正常 venv 内）：editable 安装后直接 pytest
 python3 -m venv .venv && source .venv/bin/activate
 pip install -e ".[dev]"                       # numpy + torch + pytest（可再加 pybind11）
-pytest                                        # 同上 222 个用例（未构建 C++ 扩展时 200 passed / 1 skipped）
+pytest                                        # 同上 225 个用例（未构建 C++ 扩展时 203 passed / 1 skipped）
 ```
 
 2026-11-01 实测：宿主机是 PEP 668 externally-managed（`pip install -e .` 被拒），
@@ -199,7 +199,7 @@ matmul 那行是中性：分块矩阵乘的 tile 本来就不连续，`_fast_til
 与数据无关的东西**：放行表、释放表、批大小。它们只依赖指令表和缓冲区的形状/类型。
 
 修法是一张计划缓存 `_PLAN_CACHE`，键 `(id(program), 缓冲区形状/类型)`，值
-`(program, fast, releases, step, dead缓存)`。键里带 `id(program)` 并持有强引用，
+`(program, fast, releases, step, dead缓存, proven缓存)`。键里带 `id(program)` 并持有强引用，
 取出时再 `is` 校验一次——这是这个模式唯一的正确性前提。死代码集合按
 `(批大小, 已证明的 mask 集合)` 另存一档，因为整批路径会按 chunk 连算十几次，
 除尾巴外每次的 `proven` 都一样。
@@ -227,6 +227,31 @@ matmul 那行是中性：分块矩阵乘的 tile 本来就不连续，`_fast_til
 缓存有一个必须写在文档里的副作用：它**不会**察觉你在外面 monkeypatch 了判据
 函数。测试里换实现前后要调 `codegen.clear_plan_cache()`——`tests/test_affine_fastpath.py`
 的死代码用例正因为没调而红过一次（`没少算：{'on': 5, 'off': 5}`）。
+
+### 再往下一层：`_proven_masks` 才是剩下最大的一项（同日续）
+
+计划缓存落地后重新画像，用**正确的计时器**——一次 `process_time` 包住 N 次重复再除以 N。
+之前的读数是「每次调用夹一次 `process_time`」，这个写法把计时器自身 1.3 µs 摊进结果：
+空 lambda 被量成 1.331 µs，真值是 0.035 µs。改对之后 `_align` 从 2 µs 变成 0.08 µs，
+「每条指令 10–16 µs 的胶水开销」这个说法随之作废。
+
+按「一次计时包 N 次」重测 n=4096 的 `execute`（163 µs）：`_proven_masks` 单次
+**38.2 µs**，是这条链上最大的一项（`_affine_run` 11.6 µs、term 的 `_eval` 0.3 µs、
+纯遍历 24 条指令 1.9 µs）。它只依赖 program、放行表、chunk 的 pid 向量与批大小，
+四者都离散，而**同一个 chunk 在每次 execute 里 pid 向量完全一样**——于是按
+`(nb, pid 向量的字节)` 缓存到计划里（`_proven_for`，上限 64 档，命中 0.66 µs）。
+
+| 量 | 关 | 开 |
+| --- | --- | --- |
+| `_proven_masks` 单次 | 38.20 µs | 0.66 µs（命中） |
+| `scale_gelu` n=4096 | 242–307 µs | 190–235 µs |
+| `scale_gelu` n=16384 | 416–488 µs | 308–452 µs |
+| `vector_add` n=4096 | 155.6 µs | 93.8 µs（**1.66×**） |
+
+小块的端到端比值在三次独立重跑间散得厉害（n=4096 得 1.03/1.17/1.62，中位 1.17×；
+n=16384 得 1.08/1.31/1.35，中位 1.31×），因为这台机器当时 load 12 且有别的会话
+在跑。**能钉住的只有那个固定节省 37.5 µs/次**；端到端倍率按中位报，不按最好那次报。
+大尺寸（n≥65536）上这 37 µs 摊进 1–4 ms，实测比值 0.56–1.30 全在噪声里，不构成收益证据。
 
 ---
 
@@ -654,14 +679,14 @@ addmm 写一遍 `C`、gelu 再读一遍写一遍——多出来的 `2·M·N·4` 
 ## 测试与自检闸
 
 ```bash
-PYTHONPATH=src python3 -m pytest              # 222 passed（2026-12-06 实测：构建了 gkern_cpp，0 skipped）
+PYTHONPATH=src python3 -m pytest              # 225 passed（2026-12-06 实测：构建了 gkern_cpp，0 skipped）
 PYTHONPATH=src python3 scripts/verify_numbers.py            # 重算文档里每个数字
 PYTHONPATH=src python3 scripts/verify_numbers.py --selftest # 证明这个闸会红
 ```
 
-仓库现有 **186 个测试函数**，pytest 收集 **222 条用例**（2026-12-06 实测：构建了
-C++ 扩展时 222 passed / 0 skipped；临时移走 `src/gkern_cpp*.so` 再跑同一套件是
-200 passed / 1 skipped，差的 22 条正是 `tests/test_cpp_kernels.py`）。这个「函数个数」被 `verify_numbers.py` 当断言盯着——
+仓库现有 **189 个测试函数**，pytest 收集 **225 条用例**（2026-12-06 实测：构建了
+C++ 扩展时 225 passed / 0 skipped；临时移走 `src/gkern_cpp*.so` 再跑同一套件是
+203 passed / 1 skipped，差的 22 条正是 `tests/test_cpp_kernels.py`）。这个「函数个数」被 `verify_numbers.py` 当断言盯着——
 用例数会随可选扩展变，函数个数不会，所以拿它做机器无关的文档闸。
 
 `scripts/verify_numbers.py` 是「文档数字会漂移」这个问题的可执行对策：它把

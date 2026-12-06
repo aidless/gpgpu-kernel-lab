@@ -312,14 +312,14 @@ def _buffer_signature(buffers: Dict[str, np.ndarray]) -> tuple:
 
 
 def _plan(program: Program, buffers: Dict[str, np.ndarray]) -> tuple:
-    """取（或建）这次执行的计划：``(program, fast, releases, step, dead缓存)``。"""
+    """取（或建）这次执行的计划：``(program, fast, releases, step, dead缓存, proven缓存)``。"""
     key = (id(program), _buffer_signature(buffers))
     hit = _PLAN_CACHE.get(key)
     if hit is not None and hit[0] is program:
         return hit
     fast = _fast_tiles(program, buffers)
     _last_use_map, releases = _last_use(program, fast)   # 前者只给测试/调试用
-    plan = (program, fast, releases, _batch_blocks(program), {})
+    plan = (program, fast, releases, _batch_blocks(program), {}, {})
     if len(_PLAN_CACHE) >= _PLAN_CACHE_MAX:
         _PLAN_CACHE.pop(next(iter(_PLAN_CACHE)))
     _PLAN_CACHE[key] = plan
@@ -334,6 +334,29 @@ def clear_plan_cache() -> None:
     （测试就是这么干的）。所以测试里换实现前后要显式清一次。
     """
     _PLAN_CACHE.clear()
+
+
+def _proven_for(plan: tuple, program: Program, buffers: Dict[str, np.ndarray],
+                pid_coord: tuple, nb: int) -> set:
+    """已证明恒真的 mask 集合，按 chunk 缓存。
+
+    ``_proven_masks`` 单次 38.2 µs（2026-12-06 用「一次 process_time 包住 N 次重复」
+    的正确计时器实测）——它是这条链上剩下的最大一项。
+    它只依赖 program、放行表、chunk 的 pid 向量与 nb，四者都离散，且**同一个 chunk
+    在每次 execute 里 pid 向量完全一样**，所以缓存命中的是绝大多数调用。
+
+    键用 pid 向量的字节而不是 id：``np.arange`` 每次都是新对象，id 不具可比性。
+    """
+    cache = plan[5]
+    key = (nb,) + tuple(np.asarray(v).tobytes() for v in pid_coord)
+    hit = cache.get(key)
+    if hit is not None:
+        return hit
+    hit = _proven_masks(program, plan[1], buffers, pid_coord, nb)
+    if len(cache) >= 64:
+        cache.clear()
+    cache[key] = hit
+    return hit
 
 
 def _dead_for(plan: tuple, program: Program, nb: int, proven: set) -> set:
@@ -363,7 +386,7 @@ def _execute_grid(program: Program, buffers: Dict[str, np.ndarray]) -> None:
         nb = len(chunk)
         pid_vec = tuple(np.asarray([int(c[a]) for c in chunk], dtype=np.int64)
                         for a in range(ndim))
-        proven = _proven_masks(program, fast, buffers, pid_vec, nb)
+        proven = _proven_for(plan, program, buffers, pid_vec, nb)
         dead = _dead_for(plan, program, nb, proven)   # 视图路线不读的地址算术
         values: Dict[int, np.ndarray] = _proven_values(program, proven, nb)
         for index, node in enumerate(program.instrs):

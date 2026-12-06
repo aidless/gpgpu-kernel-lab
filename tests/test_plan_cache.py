@@ -74,3 +74,62 @@ def test_dead_set_is_cached_but_keyed_by_the_proven_masks():
     b = codegen._dead_for(plan, prog, nb, proven)
     assert a is b, "同样的 (nb, proven) 应当复用"
     assert codegen._dead_for(plan, prog, nb, set()) is not a, "proven 不同要重算"
+
+
+def test_proven_cache_returns_the_same_set_as_a_fresh_computation():
+    """proven 缓存只是省算，不许改变结论：命中与否都要等于现算的集合。"""
+    codegen.clear_plan_cache()
+    prog, bufs = _program_and_buffers()
+    plan = codegen._plan(prog, bufs)
+    nb = 64
+    pid_vec = (np.arange(nb),)
+    fresh = codegen._proven_masks(prog, plan[1], bufs, pid_vec, nb)
+    cached = codegen._proven_for(plan, prog, bufs, pid_vec, nb)
+    again = codegen._proven_for(plan, prog, bufs, pid_vec, nb)
+    assert cached == fresh, "缓存首次命中就应当等于现算"
+    assert again is cached, "同一 chunk 第二次应当直接返回同一对象"
+    assert again == fresh
+
+
+def test_proven_cache_is_keyed_by_the_pid_vector():
+    """不同 chunk 的 pid 向量必须分开缓存——否则会把这一块的证明安到别的块上。
+
+    这里不假设两块一定不同（整除时它们其实相同），而是钉住「查得到的那一份
+    必须等于对同一 pid 现算的那一份」，任何把 pid 从键里去掉的实现都会在
+    pid 不同的用例上错位。
+    """
+    codegen.clear_plan_cache()
+    n, block = 65536 + 16, 256
+    x = np.random.RandomState(4).rand(n).astype(np.float32)
+    bufs = {"X": x, "OUT": np.empty_like(x)}
+    grid = (n + block - 1) // block
+    prog = compile_kernel(elementwise.scale_gelu, bufs, {"n": n, "scale": 2.0},
+                          {"BLOCK": block}, (grid,))
+    plan = codegen._plan(prog, bufs)
+    nb = 2
+    for pid in range(grid):
+        pid_vec = (np.array([pid, pid + 1]),) if pid + 1 < grid else (np.array([pid]),)
+        fresh = codegen._proven_masks(prog, plan[1], bufs, pid_vec, len(pid_vec[0]))
+        got = codegen._proven_for(plan, prog, bufs, pid_vec, len(pid_vec[0]))
+        assert got == fresh, f"pid={pid} 的缓存结果与现算不一致"
+
+
+def test_execution_results_are_identical_with_proven_cache_on_and_off():
+    """把 _proven_for 退回「每次现算」，输出必须逐位相同。"""
+    real = codegen._proven_for
+
+    def uncached(plan, program, buffers, pid_coord, nb):
+        return codegen._proven_masks(program, plan[1], buffers, pid_coord, nb)
+
+    x = np.random.RandomState(5).rand(65536).astype(np.float32)
+    try:
+        codegen.clear_plan_cache()
+        codegen._proven_for = real
+        cached = run_scale_gelu(x, 2.0, 256).output
+        codegen.clear_plan_cache()
+        codegen._proven_for = uncached
+        plain = run_scale_gelu(x, 2.0, 256).output
+    finally:
+        codegen._proven_for = real
+        codegen.clear_plan_cache()
+    assert np.array_equal(cached, plain)
