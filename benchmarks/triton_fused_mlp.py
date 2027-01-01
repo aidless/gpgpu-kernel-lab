@@ -29,6 +29,11 @@ import triton
 import triton.language as tl
 from triton.language.extra import libdevice as tld
 
+if __package__:
+    from .mlp_tiles import pick_config
+else:
+    from mlp_tiles import pick_config
+
 OUT_DIR = pathlib.Path(__file__).resolve().parent / "results"
 GELU_C = tl.constexpr(0.7978845608028654)   # sqrt(2/pi)；kernel 里只能读 constexpr 全局
 GELU_K = tl.constexpr(0.044715)
@@ -88,27 +93,6 @@ def fused_mlp_kernel(
 # 最优分块**随形状变**，不只是随 dtype 变：`--tune` 实测 2048³ fp32 上 128×128 比
 # 64×64 快 1.66×，但同一套 128×128 在 512³ / 1024×512 上又比 64×64 慢 15–20%（M 小、
 # 块大就会空转）。所以默认走下面这张按形状分档的表（扫出来的），而不是写死一个配置。
-
-
-def pick_config(m: int, k: int, n: int, dtype: torch.dtype) -> tuple[int, int, int, int, int]:
-    """这台卡上扫出来的分块表（8 个形状 × 8 配置，数据见 README「融合算子的实测缺口」）。
-
-    为什么默认不用 ``autotune``：本机显卡是共享的（另一个会话常在压 CPU、偶尔也占显存），
-    autotune 的 ``do_bench`` 被别人的负载带偏过——2048³ fp16 上它选了 128×128×32/w8
-    （同进程 0.9062 ms），而 64×128×32/w4 是 0.8143 ms，差 11%。手选配置是确定的、
-    可复现的；换卡就 ``--tune`` 重扫这张表。
-
-    三条阈值都是扫出来的，不是拍的：
-    - ``M <= 64``：行维只够一个半块，32 行一档少切一半浪费（64×32×48 上 0.90→1.08×）；
-    - ``M*N >= 4e6``（2048² 这一档）：要更宽的 tile 才喂得满张量核，
-      fp32 走 128×128/w8、fp16 走 64×128/w4；
-    - 其余中小形状 64×64×32/w4 最稳（512³ 到 1024×512×1024 全在 1.07–1.17×）。
-    """
-    if m <= 64:
-        return (32, 64, 32, 4, 3)
-    if m * n >= 4_000_000:
-        return (128, 128, 32, 8, 3) if dtype == torch.float32 else (64, 128, 32, 4, 3)
-    return (64, 64, 32, 4, 3)
 
 
 def launch_fused(a, w, bias, out, m, k, n, cfg, precision: str = "ieee"):

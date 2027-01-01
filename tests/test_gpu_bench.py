@@ -14,14 +14,14 @@ from __future__ import annotations
 
 import pathlib
 import sys
+from unittest.mock import patch
 
 import pytest
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "benchmarks"))
-sys.path.insert(0, str(ROOT / "src"))
-
-import gpu_bench  # noqa: E402（先插 sys.path 才能导入仓内脚本）
+# Keep the local triton/ script directory out of PyTorch's package discovery.
+with patch.object(sys, "path", [str(ROOT / "benchmarks"), *sys.path]):
+    import gpu_bench
 
 
 def test_bytes_formulas_are_hand_checkable():
