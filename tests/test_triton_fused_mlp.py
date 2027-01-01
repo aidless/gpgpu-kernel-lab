@@ -1,19 +1,13 @@
-"""`benchmarks/triton_fused_mlp.py` 的分块选择表（纯函数，不需要 GPU）。
-
-这张表是「哪个形状该用哪个分块」的唯一来源，改阈值就会改吞吐，所以把三档边界钉死。
-需要 torch/triton 才能 import 被测模块（装饰器在模块加载时求值），缺了就跑不了——
-CI 容器里没有 torch，用 importorskip 跳过，而不是让整套件红。
-"""
+"""Exercise the exact tile selector used by the GPU benchmark on CPU."""
 import importlib.util
 import pathlib
 
 import pytest
 
 pytest.importorskip("torch")
-pytest.importorskip("triton")
 
-_PATH = pathlib.Path(__file__).resolve().parents[1] / "benchmarks" / "triton_fused_mlp.py"
-_spec = importlib.util.spec_from_file_location("triton_fused_mlp", _PATH)
+_PATH = pathlib.Path(__file__).resolve().parents[1] / "benchmarks" / "mlp_tiles.py"
+_spec = importlib.util.spec_from_file_location("mlp_tiles", _PATH)
 tfm = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(tfm)
 
