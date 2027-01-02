@@ -20,7 +20,7 @@
 ### 1.1 基线（改动前，原样贴）
 
 ```
-cd '/home/liuzewen/F:\deepseek/gpgpu-kernel-lab'
+cd "$(git rev-parse --show-toplevel)"
 PYTHONPATH=src nice -n 10 python3 benchmarks/run_benchmarks.py
 ```
 原始输出存 `notes/.fq-evidence/bench-baseline.txt`（整份），计时行摘录（列：`numpy 墙钟 ms` / `模型预测 µs`）：
@@ -40,9 +40,9 @@ PYTHONPATH=src nice -n 10 python3 benchmarks/run_benchmarks.py
 
 ### 1.2 profile：钱花在哪（改之前）
 
-`/tmp/fq/prof1.py` 拆分编译/执行：vector_add 262144 编译 0.28 ms、执行 109.1 ms；matmul 256³ tile=16 编译 2.1 ms、执行 787.6 ms → **瓶颈 100% 在执行器，不在编译**。
+`$TMPDIR/fq/prof1.py` 拆分编译/执行：vector_add 262144 编译 0.28 ms、执行 109.1 ms；matmul 256³ tile=16 编译 2.1 ms、执行 787.6 ms → **瓶颈 100% 在执行器，不在编译**。
 
-`/tmp/fq/prof2.py` 按 IR op 计时（matmul tile=32，64 个 block，共 185.9 ms）：`load` 2048 次 51.6 ms（27.8%，25.2 µs/次）、`add` 4288 次 17.2 ms、`const` 7552 次 14.0 ms、`lt` 4224 次 11.7 ms、`expand_dims` 2176 次 11.3 ms（5.2 µs/次）、`dot` 1024 次 6.4 ms。vector_add 262144（1024 个 block，99.6 ms）：`load` 2048 次 40.4 ms（40.6%，19.7 µs/次）。
+`$TMPDIR/fq/prof2.py` 按 IR op 计时（matmul tile=32，64 个 block，共 185.9 ms）：`load` 2048 次 51.6 ms（27.8%，25.2 µs/次）、`add` 4288 次 17.2 ms、`const` 7552 次 14.0 ms、`lt` 4224 次 11.7 ms、`expand_dims` 2176 次 11.3 ms（5.2 µs/次）、`dot` 1024 次 6.4 ms。vector_add 262144（1024 个 block，99.6 ms）：`load` 2048 次 40.4 ms（40.6%，19.7 µs/次）。
 
 根因（`src/gkern/compiler/codegen.py:126` 的 `_execute_block` 与 `:163` 的 `_eval`）：**每一条 IR 指令对一个只有 256–4096 元素的 tile 单独发一次 numpy 调用**，单次调用固定开销 2–27 µs，而一次 256³ matmul 有 423 条指令 × 256 个 block = 10.8 万次 Python 层 numpy 调用。算力不是瓶颈，**每 block 的 Python 循环才是**。
 
@@ -93,7 +93,7 @@ native softmax(64,1024): min=0.197 ms
 - 整套的 native 地板 ≈ 3×2.35 + 0.039 + 0.197 ≈ **7.3 ms**（若按 p50 算 ≈ 22 ms）；基线 1127.4 ms ÷ 7.3 ms ≈ **154×** 是"把所有 Python 开销清零、只剩 numpy"的理论上限。
 - 现在我们 118.5 ms（A/B 口径），离 native 地板还有 **16×** 的差距。
 
-剩余瓶颈（批量路径 profile，`/tmp/fq/prof3.py`）：matmul tile=16 共 47.3 ms 里 `load` 占 39.4%（18.6 ms / 64 次）、`add` 占 26.1%、`dot` 只占 4.4%；vector_add 262144 共 3.43 ms 里 `load` 占 58.3%。也就是钱全部花在**地址/掩码整数运算 + 花样下标 gather**上：matmul tile=16 每跑一遍要处理 9.3M 个 tile 元素（tile=64 只要 4.0M），而真算法只有 33.5 MFLOP。
+剩余瓶颈（批量路径 profile，`$TMPDIR/fq/prof3.py`）：matmul tile=16 共 47.3 ms 里 `load` 占 39.4%（18.6 ms / 64 次）、`add` 占 26.1%、`dot` 只占 4.4%；vector_add 262144 共 3.43 ms 里 `load` 占 58.3%。也就是钱全部花在**地址/掩码整数运算 + 花样下标 gather**上：matmul tile=16 每跑一遍要处理 9.3M 个 tile 元素（tile=64 只要 4.0M），而真算法只有 33.5 MFLOP。
 
 **裁决**：采纳本次改动（+7.2×，可复算、语义不变、有对拍闸）。**"100×"这个目标不采纳**——目标值低于同机 numpy 自身的水平（0.359 ms < 2.35 ms），继续在同一种执行模型里不可能达到；要到 100× 必须换执行模型，见第 4 节。实测 7.2×，剩余瓶颈是 IR 逐行解释器本身的地址与掩码整数运算。
 
@@ -104,7 +104,7 @@ native softmax(64,1024): min=0.197 ms
 ### 2.1 先证明功能没少
 
 ```
-cd '/home/liuzewen/F:\deepseek/gpgpu-kernel-lab'
+cd "$(git rev-parse --show-toplevel)"
 PYTHONPATH=src nice -n 10 python3 -m pytest          # 改动前：163 passed
 PYTHONPATH=src nice -n 10 python3 -m pytest          # 改动后：180 passed in 22.04s
 PYTHONPATH=src nice -n 10 python3 eval/run_cases.py  # 20/20 cases passed（改动前后各一次，均绿）
@@ -418,7 +418,7 @@ triton_fused_mlp.json}`（重跑）、`README.md`（算子表换成本次运行 
 上一轮把「fp32 2048³ 输 9%」归因为「手写死 64×64×32」，并留了待办「换 autotune」。
 这一轮把它做完了，**结论是待办里的假设只对了一半**。
 
-**Q1 性能×100**：扫了 8 个形状 × 8 个配置（`/tmp/sweep_all.py`，同进程 min-of-3）。
+**Q1 性能×100**：扫了 8 个形状 × 8 个配置（`$TMPDIR/sweep_all.py`，同进程 min-of-3）。
 `2048³ fp32` 的最优配置确实是 128×128×32/w8（2.7647 ms），写死的 64×64×32 是 2.9403 ms
 ——换配置**只追回 6%，不是 9% 里的大头**；同场 torch 2.9206 ms，所以追平后是 **1.06×**。
 真结论：IEEE fp32 的 `tl.dot` 没有张量核可用，cuBLAS 的 SIMT GEMM 就是这个卡上的天花板，
@@ -504,7 +504,7 @@ Triton TF32（2.3822 ms）**快 6%**。也就是说我们的优势只剩「少�
 
 **Q1 性能还能不能翻一百倍**
 
-不能，而且这一轮连「再快 20%」都拿不到。刚才那次画像（`/tmp/prof3.py`，monkeypatch 包住
+不能，而且这一轮连「再快 20%」都拿不到。刚才那次画像（`$TMPDIR/prof3.py`，monkeypatch 包住
 `_fast_tiles`/`_proven_masks`/`_dead_tiles`/`_proven_values`/`_eval`/`_scatter`/`_affine_load`/
 `_affine_store`/`run`）在 `vector_add` n=262144、BLOCK=1024、单次 3.77 ms 里给出：
 
@@ -530,7 +530,7 @@ Triton TF32（2.3822 ms）**快 6%**。也就是说我们的优势只剩「少�
 | softmax 64×1024 | 1.910 ms | 1.903 ms | 1.003× |
 | gelu 65536 | 5.314 ms | 5.251 ms | 1.012× |
 
-（同进程交替 15 轮、`time.process_time()`、每模式取最小 20% 均值；脚本 `/tmp/ab_sentinel.py`。）
+（同进程交替 15 轮、`time.process_time()`、每模式取最小 20% 均值；脚本 `$TMPDIR/ab_sentinel.py`。）
 
 **剩下的 33% 是 `_eval` 的逐条 numpy 调用本身**——`add` 一条就是一次 262144 元素的
 `np.add`，但外面还套着 5 次 `_eval` 分发、`values` 字典存取、`_ensure` 规整。这是
@@ -598,7 +598,7 @@ Triton TF32（2.3822 ms）**快 6%**。也就是说我们的优势只剩「少�
 （只看地址花纹算不算得出来）+ 让 `_dead_tiles` 在有证明时也跑（`lt` 因此可跳过）之后，
 小块从 0.80× 变成 1.07×，而且没有一例变慢。
 
-100 倍仍然不在这一层。顺手量了纯 numpy 地板（同一元素数、`/tmp/floor2.py`）：
+100 倍仍然不在这一层。顺手量了纯 numpy 地板（同一元素数、`$TMPDIR/floor2.py`）：
 `262144` 个元素一次 ``np.add`` fp32 **46 µs**、int64 稠密 59.5 µs、int64 广播 105 µs、
 `clip` 199 µs、`buf[idx]` 456 µs、`np.where` 188 µs。也就是说**一条访存指令的下限就是
 50–450 µs**，而 `vector_add 4.19M` 现在是 0.1615 ms——它早就贴着 98.7% 带宽，
@@ -663,7 +663,7 @@ numpy 调用的开销，不是内存。
 | 65536 | **3.12×** |
 | 262144 | **2.51×** |
 
-**钱花在哪**（`/tmp/prof9.py`，gelu n=4096 单次 793 µs、22 条指令）：
+**钱花在哪**（`$TMPDIR/prof9.py`，gelu n=4096 单次 793 µs、22 条指令）：
 
 | 项 | 耗时 | 次数 |
 |---|---|---|
@@ -698,17 +698,17 @@ numpy 造 ndarray 的固定成本），20 条指令就是 130 µs。也就是说
 
 **否证过程**（同一台机器、同进程）：
 
-1. `_eval` 逐条计时 vs 裸 numpy 做同样的事（`/tmp/prof16.py`，同一批操作数、按
+1. `_eval` 逐条计时 vs 裸 numpy 做同样的事（`$TMPDIR/prof16.py`，同一批操作数、按
    `codegen._align` 对齐后裸量）：`mul` 871.5 µs vs 788.3 µs、169.7 vs 862.2、
    245.5 vs 804.7、538.9 vs 976.8，`add` 231.8 vs 942.8，`tanh` 651.5 vs 1283.3。
    **两者同一量级、互有胜负** ⇒ 解释器那层薄开销（`_ensure`/`_operands`）不是主因。
-2. 三臂对照（`/tmp/ws2.py`，n=262144，21 轮交替取 p20）：手写一条 numpy 表达式
+2. 三臂对照（`$TMPDIR/ws2.py`，n=262144，21 轮交替取 p20）：手写一条 numpy 表达式
    **1725 µs**、同样 10 条调用但中间值全留 **5381 µs**、同样 10 条调用但用完即 pop
    **1871 µs**。指令条数完全一样，`keep/release = 2.88×`。
-3. 四臂版加「中间值来自预先触碰过的缓冲池」（`/tmp/pool.py`）：`keep` 3.12× →
+3. 四臂版加「中间值来自预先触碰过的缓冲池」（`$TMPDIR/pool.py`）：`keep` 3.12× →
    `keep_pool` 2.09×，且 **minor page fault/次 从 1752 降到 0**。⇒ 两条原因各占一半：
    工作集超出缓存、以及每次新分配的首次触碰页错误。
-4. 真实执行器里做原型（`/tmp/live.py` → `execute_live`）：n=262144 单次
+4. 真实执行器里做原型（`$TMPDIR/live.py` → `execute_live`）：n=262144 单次
    **12928.7 → 6430.7 µs（2.01×）**，输出逐位一致；随机顺序各 40 轮复核
    **13514.5 → 3942.3 µs（p20 比 0.29×，median 比 0.47×）**。
 
@@ -733,7 +733,7 @@ numpy 造 ndarray 的固定成本），20 条指令就是 130 µs。也就是说
   1. **中间结果复用缓冲池**：判据＝`keep_pool` 那一臂的 2.09× 能在真实执行器里复现
      一半（≥1.4×，n=262144）；预期省掉剩下那 1752 次 page fault；成本约 0.5 天
      （要给每个 tile 按 `(shape, dtype)` 分池、并在值被释放时归还）。
-     命令：`PYTHONPATH=src python3 /tmp/ab_rel.py` 加一条 pool 臂。
+     命令：`PYTHONPATH=src python3 $TMPDIR/ab_rel.py` 加一条 pool 臂。
   2. **`_ensure` 的 `broadcast_to` 缓存**：判据＝const 指令在 1364 个 chunk 里的
      总耗时减半（`prof13.py` 记到 5 次 const 共 257 µs）；预期省 100–150 µs/次执行；
      成本约 2 小时。
@@ -761,15 +761,15 @@ numpy 造 ndarray 的固定成本），20 条指令就是 130 µs。也就是说
 **二 基线（改动前，同机同进程）**
 
 `PYTHONPATH=src python3 -m pytest --ignore=tests/test_repo_hygiene.py` → 218 passed（2f67b6f）。
-小块排他画像（`/tmp/prof_small.py`，n=4096，total 1192 µs）：`_eval` 205.04 µs（17.2%）、
+小块排他画像（`$TMPDIR/prof_small.py`，n=4096，total 1192 µs）：`_eval` 205.04 µs（17.2%）、
 `_ensure` 140.46（11.8%）、`_batch_blocks` 129.56（10.9%）、`_operands` 83.76、`_align` 62.11。
-单独量 `cg._batch_blocks(prog)`：**129.08 µs/次**（`/tmp/bb.py`，200 次取 p20）。
+单独量 `cg._batch_blocks(prog)`：**129.08 µs/次**（`$TMPDIR/bb.py`，200 次取 p20）。
 
 **三 改了什么（`src/gkern/compiler/codegen.py`，commit 8adb0f1）**
 
 1. `_batch_blocks` 里的 `int(np.prod(node.shape))` 换成纯 Python 连乘 `_numel(shape)`。
    单次 `np.prod((256,))` = 6.182 µs、`math.prod` = 1.659 µs，23 个 Tile 差 130 µs。
-   实测 `_batch_blocks` 73.02 → 12.62 µs（`/tmp/ab_bb.py`，30 轮交替）。
+   实测 `_batch_blocks` 73.02 → 12.62 µs（`$TMPDIR/ab_bb.py`，30 轮交替）。
 2. `_ensure` 补完前导批轴后若 `res.shape == target` 直接返回，省掉第二次 `broadcast_to`。
 3. `_PLAN_CACHE`：键 `(id(program), 缓冲区形状/类型)`，值
    `(program, fast, releases, step, dead缓存)`；取出时 `hit[0] is program` 再校验一次
@@ -846,7 +846,7 @@ numpy 造 ndarray 的固定成本），20 条指令就是 130 µs。也就是说
 1.3 µs 的读数全部失真：`_align` 被量成 2 µs（真值 0.082 µs）、np.zeros((16,256)) 被量成
 6 µs（真值 0.645 µs）。
 
-改对的写法（`/tmp/harness.py`）：预热后，一次 `process_time()` 包住 N 次重复再除以 N，
+改对的写法（`$TMPDIR/harness.py`）：预热后，一次 `process_time()` 包住 N 次重复再除以 N，
 多轮取最小值。
 
 ### 三、改对之后 n=4096 的真实去向

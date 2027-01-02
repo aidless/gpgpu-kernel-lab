@@ -1,82 +1,79 @@
 # gpgpu-kernel-lab
 
-[![CI](https://github.com/aidless/gpgpu-kernel-lab/actions/workflows/ci.yml/badge.svg)](https://github.com/aidless/gpgpu-kernel-lab/actions/workflows/ci.yml)
+没有 GPU 时，把 warp 掩码、访存合并、共享内存 bank 冲突、roofline 和算子融合做成可执行、可对拍的 CPU 模型。
+本仓库不测量真实 GPU。硬件耗时、达成带宽、bf16 存储流量、国产卡或 TPU 上的行为都是未知，不用模型输出去填。
+假设设备上的 predicted_ms 是公式，不是墙钟。CPU 上的计数用 `scripts/offline_cpu.sh` 重算。
 
-> **English TL;DR**: A GPGPU operator/compiler/PyTorch-adaptation lab that runs entirely on CPU: an executable SIMT model (masks, divergence, coalescing transactions, bank conflicts), a Triton-style DSL→IR→pass→numpy-executor stack with a cost model, six operators checked element-wise against numpy, plus `torch.library` custom ops and a `torch.compile` backend. Run `PYTHONPATH=src python3 -m pytest` and `benchmarks/run_benchmarks.py`; `scripts/verify_numbers.py` recomputes every documented figure. It is explicitly not a cycle-level GPU simulator or production backend; the single real-GPU (T4) measurement is reconciled separately.
+## 观测状态
 
-一个**在纯 CPU 上就能跑通**的 GPGPU 算子 / 编译器 / PyTorch 适配实验台。
+| 主张 | 状态 | 怎么核对 |
+|---|---|---|
+| 事务数、bank 冲突、融合字节、复用上界、调度整数、tile 算术强度 | OBSERVED (CPU) | `pytest` 与 `scripts/verify_numbers.py` |
+| numpy 墙钟（`bench.md` 那一列） | OBSERVED (CPU)，随机器变，不设门槛 | `benchmarks/run_benchmarks.py`；不是设备时间 |
+| roofline 的 `predicted_ms` | OBSERVED (CPU) 的公式输出；设备参数是假设的 | 同一套脚本；不是硬件时间 |
+| 真实 GPU 耗时、达成带宽、bf16 存储流量、国产卡、TPU | UNKNOWN | 离线路径不跑；`benchmarks/results/` 里没有这些结果 |
+| `benchmarks/results/triton_softmax_t4.json` | 归档日志，不是这次观测 | `analyze_triton.py` 只重算模型侧分母；CI 不重跑 GPU |
 
-它不假装自己有 GPU。它做的是把真正决定 GPU 性能的机制——warp 掩码、分支发散、
-访存合并、共享内存 bank 冲突、roofline 受限判断、算子融合、分块调优、
-`torch.compile` 自定义后端、`torch.library` 自定义算子——做成**可执行、可测量、
-每个数字都能从本仓库代码重算**的最小实现。
+## 离线 CPU 路径
 
-> 定位一句话：**这里的所有结论都来自代码，不来自话术。**
-> 你看到的每一个百分数、字节数、事务数，都能用 `pytest` 或
-> `benchmarks/run_benchmarks.py` 当场复算出来。
+依赖装好之后不需要网络，也不需要 GPU。CPU 版 PyTorch 就够。仓库现有 **202 个测试函数**。
 
----
+```bash
+python3 -m venv .venv && . .venv/bin/activate
+pip install torch --index-url https://download.pytorch.org/whl/cpu
+pip install -e ".[dev]"
+bash scripts/offline_cpu.sh
+```
+
+`scripts/offline_cpu.sh` 依次跑 `pytest`、`scripts/verify_numbers.py`（含 `--selftest`）、
+`examples/quickstart.py`、`benchmarks/run_benchmarks.py`。它不调用 `benchmarks/triton/`
+或 `benchmarks/tpu/`。那些脚本在没有对应设备时退出，并且不写结果文件。
+
+没装 C++ 扩展时 pytest 是 216 项（按源码收集） + 1 个模块级 skip。装了扩展
+（`pip install -e ".[cpp]" --no-build-isolation`）是 238 项（按源码收集）。
+不想安装包时，用 `PYTHONPATH=src` 跑同样的四个入口。
+
+`examples/quickstart.py` 会打印设备参数卡、访存合并、分支发散、算子 IR 与代价、融合字节。
+打印出来的 TFLOPS 是假设参数，不是吞吐。
+
+## 清单
+
+这些个数由 `scripts/inventory.py` 对源码和 `benchmarks/results/bench.json` 重算。
+文档改了而树没改，`verify_numbers.py` 会失败。
+
+| 项 | 个数 |
+|---|---:|
+| test_functions | 202 |
+| pytest_items_with_cpp | 238 |
+| pytest_items_without_cpp | 216 |
+| pytest_module_skips_without_cpp | 1 |
+| cpp_pytest_items | 22 |
+| bench_kernel_rows | 9 |
+| bench_fusion_rows | 4 |
+| bench_smem_rows | 2 |
+| bench_bank_rows | 2 |
+| bench_reuse_rows | 3 |
+| bench_precision_rows | 4 |
+| bench_schedule_rows | 8 |
+| bench_schedule_verdicts | 2 |
+| ci_python_versions | 2 |
+| failure_modes | 11 |
 
 ## 它是什么 / 不是什么
 
 | 是 | 不是 |
 |---|---|
-| 一套能在 CPU 上真实执行的 SIMT 执行模型（掩码 / 发散 / 事务 / bank 冲突） | 一个 GPU 模拟器（不做周期级时序仿真） |
-| 一个 Triton 风格的 DSL → IR → pass → 执行器 / 代价模型 | 一个能跑在真实国产卡上的算子库 |
-| 用 `torch.library` + `torch.compile` 后端做的框架适配样例 | 一个生产可用的 PyTorch 后端 |
-| 六个算子（vector_add / scale_gelu / softmax / layernorm / matmul / fused_mlp）与 numpy 逐元素对拍 | 一份性能 benchmark 报告 |
+| 一套能在 CPU 上执行的 SIMT 模型（掩码 / 发散 / 事务 / bank 冲突） | 周期级 GPU 模拟器，或一张真实加速卡 |
+| 一个 Triton 风格的 DSL → IR → pass → 执行器 / 代价模型 | 一个能在国产卡上跑的算子库 |
+| `torch.library` + `torch.compile` 后端的 CPU 样例 | 生产可用的 PyTorch 设备后端 |
+| 六个算子与 numpy 逐元素对拍 | 一份 GPU 性能报告 |
 
-**边界（必须说清楚）**：**本机有 GPU**（2026-12-04 复测：`nvidia-smi` 在
-`/usr/bin/nvidia-smi`，`NVIDIA GeForce RTX 3060 Laptop GPU`，6144 MiB，驱动
-595.99.02 / CUDA 13.2，compute capability 8.6；`torch 2.14.1+cu130` 的
-`torch.cuda.is_available() == True`；Triton 3.8.0 能在卡上编译并执行 kernel——
-vector-add 对拍 `max_err = 0.0`，512×1024 行 softmax 对拍 `max_err = 7.45e-09`，
-cuBLAS 1024³ matmul 结果有限）。唯一仍然缺的是 **CUDA 工具链**：`nvcc` 不存在、
-没有 `/usr/local/cuda`，所以 `.cu` 编译路径跑不了，只能走 Triton 的运行时编译。
+静默对不上硬件的地方写在 [docs/FAILURE_MODES.md](docs/FAILURE_MODES.md)。短的边界：
 
-> 上一版这里写的是「本机没有 GPU（`nvidia-smi`/`nvcc` 均不存在，
-> `torch.cuda.is_available() == False`），Triton 报 `0 active drivers`」——
-> 那是 2026-11 之前的环境快照，驱动装好后整段已失效，2026-12-04 复测后改正。
-> **任何「本机没有 X」的能力断言都必须带日期，且用前现测**：这台机器的
-> 驱动/Toolkit 是会被改的，README 里的否定结论不能当证据引用。
-
-因此本仓库的定位仍然是 CPU 教学模型，但「真卡实测」不再被环境阻断，而是**受显存约束**：
-
-- 设备模型里的 TFLOPS / 带宽默认仍是**假设机**（`DeviceInfo` 默认参数）算出的解析值，
-  **不是真卡实测**；要真卡数字就得自己传实测的 `DeviceInfo`；
-- 代价模型给的是**理论下界**，不含 cache 命中、发射开销、bank 冲突的真实代价；
-- numpy 执行器的墙钟是「真的算了」，但它逐 block 走 Python 循环，
-  **比模型预测慢 2–3 个数量级是正常的**，不能当性能读数；
-- 真卡数字现在有了，但只在本机 RTX 3060 Laptop（6 GB 显存、80 W 功耗上限）的规模内有效：
-  显存余量约 5.6 GB，跑不了 7B 级模型；且本机同时是桌面机，跑重活要守资源红线
-  （CPU/内存/GPU 各留 ≥5%）。实测口径与结果见下方「真卡基准」一节。
-- `explain()` 有一个已知局限：同一个原函数分别编译成 static 与 dynamic 两个包装时，
-  Dynamo 的 cache entry 是共享的，两个包装会被归到同一份结论（实测两者都返回
-  `只支持静态形状…s77`）。不同函数、以及同一包装的重编译都能正确区分。
-
----
-
-## 快速开始
-
-```bash
-cd gpgpu-kernel-lab
-# 方式 A（推荐，避免 PEP 668 externally-managed 报错）：源码直跑，不安装
-PYTHONPATH=src python3 -m pytest            # 225 个用例通过（2026-12-06 实测：构建了 gkern_cpp 时 225 passed / 0 skipped；未构建时 203 passed / 1 skipped）
-PYTHONPATH=src python3 examples/quickstart.py
-PYTHONPATH=src python3 benchmarks/run_benchmarks.py
-
-# 方式 B（正常 venv 内）：editable 安装后直接 pytest
-python3 -m venv .venv && source .venv/bin/activate
-pip install -e ".[dev]"                       # numpy + torch + pytest（可再加 pybind11）
-pytest                                        # 同上 225 个用例（未构建 C++ 扩展时 203 passed / 1 skipped）
-```
-
-2026-11-01 实测：宿主机是 PEP 668 externally-managed（`pip install -e .` 被拒），
-所以**方式 A 是在这台机器上的可靠路径**——`PYTHONPATH=src` 让 `pytest`、
-`examples/quickstart.py`、`benchmarks/run_benchmarks.py` 三个入口都无需安装即可跑。
-
-`examples/quickstart.py` 会依次打印：设备模型、访存合并对比、分支发散、
-六个算子的 IR 与代价、融合省下的字节、`torch.compile` 融合结论。
+- 默认 `DeviceInfo` 的 TFLOPS / 带宽是假设参数，不是某张卡的规格书；
+- 代价模型是理论下界，不含 cache、发射开销、bank 冲突的时间；
+- numpy 墙钟是 Python 循环，不能当性能读数；
+- `explain()` 在同一原函数的 static / dynamic 两个包装之间会共享 Dynamo cache entry。
 
 ---
 
@@ -106,158 +103,12 @@ src/gkern/
 
 ---
 
-## 访存快路径：把线性地址换成视图（2026-12-04）
+## 可复算的数字（OBSERVED (CPU)，来自 `benchmarks/run_benchmarks.py` 与 `pytest`）
 
-执行器原来对每条 `tl.load` 都做「算下标 → `clip` → `buf[safe]` → `where`」。
-把这段逐条计时（monkeypatch `_eval`/`_scatter`）后，n=262144 的 `vector_add` 里
-`load` 占 **54.2%**、`store` 占 **35.3%**，剩下的地址算术只占 7.8%——慢在访存本身。
+下面的表是 CPU 上的计数或公式。`predicted_ms` / `µs` 用的是假设参数卡，不是硬件时间。
+numpy 墙钟只出现在 `benchmarks/results/bench.md`，不在这里当结果引用。
 
-两条改动：
-
-1. **仿射地址 → 零拷贝视图**。`ir.py` 新增 `Affine`（`const + Σ axis[d]*idx_d + Σ coef*term`）
-   侧表，由 `arange`/`program_id`/整数 `const`/`add`/标量 `mul`/`broadcast`/`expand_dims`
-   推出来；`codegen` 在访存前若判出「整块连续」就用 `np.lib.stride_tricks.as_strided`
-   直接出视图，不再造下标数组。副作用表**不放在 `Tile.attrs` 里**：`passes.py` 拿
-   `repr(attrs)` 做签名、`clone` 时原样搬运旧 id，放进去会在 pass 重编号后静默指错。
-2. **死地址算术消除**。视图路线根本不读 offsets，那些 `program_id → mul → add → arange`
-   本该不算。第一版写了却**一行都没省下来**——因为 mask 是 `offs < n`，它是 offsets 的
-   函数，于是 offsets 又「被需要」了。真正管用的顺序是：先把 `offs < C` 证明恒真
-   （要求仿射首址非负、末址 ≤ C−1、批内首尾相接），mask 死了 offsets 才跟着死。
-
-三道保险，任何一条失手都退回原来的 gather 路径：静态判据（仿射必须是 C 序连续块、
-一次至少 32 KiB，低于它视图反而更慢）、运行时边界（首址非负、末址在界内）、批内
-整块首尾相接。运行时失手时 offsets 已被跳过，靠 `_fill_missing` 按依赖逆序补算回来。
-
-实测（三臂同进程交错 A/B，每模式取最小 20% 样本均值，抵消机器负载漂移）：
-
-| 用例 | 原实现 | 仅视图 | 视图 + 死代码消除 |
-| --- | --- | --- | --- |
-| `vector_add` n=65536 | 2.508 ms | 0.557 ms | **0.523 ms（4.80×）** |
-| `vector_add` n=262144 | 16.539 ms | 6.816 ms | **4.167 ms（3.97×）** |
-| `softmax` 64×1024 | 1.600 ms | 0.796 ms | **0.701 ms（2.28×）** |
-| `scale_gelu` n=65536 | 3.682 ms | 1.266 ms | **1.198 ms（3.07×）** |
-| `matmul` 256³ BK=16 BM=BN=32 | 17.070 ms | 19.285 ms | 21.349 ms（**中性**） |
-
-matmul 那行是中性：分块矩阵乘的 tile 本来就不连续，`_fast_tiles` 直接是空表，
-三臂走同一条路径，10–20% 的差是噪声（把它当「回退」是误读）。小块同理——4096 元素
-那档视图门槛过不去，所以加了 `_views_in_use` 早退，否则两个 pass 要多花 18 µs
-（`execute` 本身才 307 µs），会让小用例慢 9%。
-
-诚实边界：只对「一块连续内存 + 常步长」成立。NCHW 跨通道、转置读、gather 索引
-（`offs` 是任意数组）都走原路径；带 mask 的 store 也不提速——重复地址的写顺序
-会影响结果，只能退回 gather。
-
----
-
-## 执行器的「用完即扔」（2026-12-05）
-
-上一节把访存修好之后，`scale_gelu` n=262144 还是 14 ms。逐条指令计时显示慢在
-`mul`（7 次共 8.07 ms，单次 1152 µs）与 `tanh`（1.81 ms），可裸 numpy 做同样的事
-只要 788 µs 和 1283 µs——**解释器开销不是主因**。真正的差别是「同时活着的东西有
-多少」：每个 Tile 的结果都留在 `values` 字典里，262144 个 fp32 就是 1 MB，
-24 条指令的 kernel 因此同时持有约 10 MB 活数据。
-
-同进程三臂对照（21 轮交替，p20，n=262144）：
-
-| 臂 | 做法 | p20 | 相对手写 |
-| --- | --- | --- | --- |
-| `manual` | 手写一条 numpy 表达式 | 1725 µs | 1.00× |
-| `keep` | 同样 10 条 numpy 调用，中间值全留 | 5381 µs | **3.12×** |
-| `release` | 同样 10 条调用，用完即 `pop` | 1871 µs | **1.08×** |
-
-`keep` 与 `release` 的指令条数完全一样，差 2.88 倍。四臂版再加一个
-`keep_pool`（中间值来自预先触碰过的缓冲池）落在 2.09×，且 page fault/次从
-1752 降到 0——两条原因的占比也量出来了：**约一半是工作集超出缓存，一半是新分配
-的首次触碰页错误**。
-
-于是执行器加一张读者表：`_last_use()` 一次算出每个 tile 的「最后一个读者」
-（读者包括别的 Tile 的 `args`、`StoreInstr`/`SmemStoreInstr` 的 offsets/value/mask，
-以及仿射 `terms`），并**预先展开成 `releases[index]` 元组**——早先版本每条指令都扫
-一遍全表，指令数一多就是 O(n²) 纯开销，小块上把收益吃干净。执行完一条就按该表
-`values.pop()`。
-
-随机顺序 A/B（开关 `_release`，各 30–40 轮取 p20；顺序随机化排除「先跑的沾光」）：
-
-| 用例 | 关 | 开 | 倍率 |
-| --- | --- | --- | --- |
-| `scale_gelu` n=262144 | 14.71 ms | 7.20 ms | **2.04×** |
-| `matmul` 256³ BM=BN=16 | 59.45 ms | 30.69 ms | **1.94×** |
-| `matmul` 256³ BM=BN=32 | 27.51 ms | 19.38 ms | **1.42×** |
-| `scale_gelu` n=65536 | 1.465 ms | 1.220 ms | 1.20× |
-| `vector_add` n=262144 | 0.667 ms | 0.719 ms | 0.93×（噪声） |
-| `scale_gelu` n=4096 | 588 µs | 616 µs | 0.95×（噪声） |
-
-三条安全约束写在 `_release()` 的文档里：已证明恒真的 mask 是 0 维哨兵不能删；
-读者表必须包含**所有**读者（漏一个，`_fill_missing` 就会拿到已删的值）；
-`tests/test_liveness.py` 用「把 Store 的 offsets/value/mask 从读者表里删掉」和
-「把所有释放提前一条」两个变异做反证——两个都能让测试红。
-
-## 执行计划缓存：把与数据无关的活挪到第一次（2026-12-06）
-
-「用完即扔」把大块（n=262144）修到和手写 numpy 打平（1.00×），可小块
-（n=4096）还差 16.96×。剖开看，600 µs 里有 52 µs 花在**每次 execute 重算同一批
-与数据无关的东西**：放行表、释放表、批大小。它们只依赖指令表和缓冲区的形状/类型。
-
-修法是一张计划缓存 `_PLAN_CACHE`，键 `(id(program), 缓冲区形状/类型)`，值
-`(program, fast, releases, step, dead缓存, proven缓存)`。键里带 `id(program)` 并持有强引用，
-取出时再 `is` 校验一次——这是这个模式唯一的正确性前提。死代码集合按
-`(批大小, 已证明的 mask 集合)` 另存一档，因为整批路径会按 chunk 连算十几次，
-除尾巴外每次的 `proven` 都一样。
-
-顺带两处零风险改动：`_batch_blocks` 里的 `np.prod` 换纯 Python 连乘
-（单次 6.18 µs → 1.66 µs，23 个 tile 就是 130 µs 与 10 µs 的差别）；`_ensure`
-补完前导批轴后若已达目标形状就直接返回，省掉第二次 `broadcast_to`。
-
-同进程逐轮交替（25 轮，p20，括号内是单独隔离该改动时的比值）：
-
-| 用例 | 关 | 开 | 合计倍率 |
-| --- | --- | --- | --- |
-| `scale_gelu` n=4096 | 357.8 µs | 271.1 µs | **1.33×**（计划缓存 1.26×） |
-| `scale_gelu` n=16384 | 428.9 µs | 344.5 µs | **1.21×**（1.23×） |
-| `scale_gelu` n=65536 | 649.6 µs | 556.0 µs | **1.15×**（1.13×） |
-| `scale_gelu` n=262144 | 1635.9 µs | 1462.1 µs | 1.10× |
-| `vector_add` n=4096 | 240.0 µs | 201.9 µs | **1.14×** |
-| `vector_add` n=65536 | 312.9 µs | 278.5 µs | 1.11× |
-| `vector_add` n=262144 | 377.9 µs | 344.7 µs | 1.11× |
-
-**收益随尺寸下降**：大块早就被带宽/算力绑死，缓存省的是固定成本。所以这张表
-也解释了这个仓此后的方向——单核 numpy 执行器在 262144 上已经没有空间，剩下的
-只有「小 kernel 的固定成本」与「换执行后端」两条路。
-
-缓存有一个必须写在文档里的副作用：它**不会**察觉你在外面 monkeypatch 了判据
-函数。测试里换实现前后要调 `codegen.clear_plan_cache()`——`tests/test_affine_fastpath.py`
-的死代码用例正因为没调而红过一次（`没少算：{'on': 5, 'off': 5}`）。
-
-### 再往下一层：`_proven_masks` 才是剩下最大的一项（同日续）
-
-计划缓存落地后重新画像，用**正确的计时器**——一次 `process_time` 包住 N 次重复再除以 N。
-之前的读数是「每次调用夹一次 `process_time`」，这个写法把计时器自身 1.3 µs 摊进结果：
-空 lambda 被量成 1.331 µs，真值是 0.035 µs。改对之后 `_align` 从 2 µs 变成 0.08 µs，
-「每条指令 10–16 µs 的胶水开销」这个说法随之作废。
-
-按「一次计时包 N 次」重测 n=4096 的 `execute`（163 µs）：`_proven_masks` 单次
-**38.2 µs**，是这条链上最大的一项（`_affine_run` 11.6 µs、term 的 `_eval` 0.3 µs、
-纯遍历 24 条指令 1.9 µs）。它只依赖 program、放行表、chunk 的 pid 向量与批大小，
-四者都离散，而**同一个 chunk 在每次 execute 里 pid 向量完全一样**——于是按
-`(nb, pid 向量的字节)` 缓存到计划里（`_proven_for`，上限 64 档，命中 0.66 µs）。
-
-| 量 | 关 | 开 |
-| --- | --- | --- |
-| `_proven_masks` 单次 | 38.20 µs | 0.66 µs（命中） |
-| `scale_gelu` n=4096 | 242–307 µs | 190–235 µs |
-| `scale_gelu` n=16384 | 416–488 µs | 308–452 µs |
-| `vector_add` n=4096 | 155.6 µs | 93.8 µs（**1.66×**） |
-
-小块的端到端比值在三次独立重跑间散得厉害（n=4096 得 1.03/1.17/1.62，中位 1.17×；
-n=16384 得 1.08/1.31/1.35，中位 1.31×），因为这台机器当时 load 12 且有别的会话
-在跑。**能钉住的只有那个固定节省 37.5 µs/次**；端到端倍率按中位报，不按最好那次报。
-大尺寸（n≥65536）上这 37 µs 摊进 1–4 ms，实测比值 0.56–1.30 全在噪声里，不构成收益证据。
-
----
-
-## 可复算的数字（全部来自 `benchmarks/run_benchmarks.py` 与 `pytest`）
-
-**设备模型（解析值，假设机）**
+**设备模型（解析值，虚构参数卡 `generic-domestic-gpgpu`）**
 
 | 量 | 值 | 公式 |
 |---|---:|---|
@@ -321,8 +172,8 @@ global → L1 的往返与 bank 冲突，不是 HBM 流量：每个 block 仍然
 | 2048 | 1090519040 | 16.25 | memory | 50331648 | 352.0 | compute |
 
 理想复用（每个输入只从 HBM 读一次）下方阵 GEMM 的 `AI = N/6`，
-交叉点 256 FLOP/B 需要 **N ≥ 1536**——而把 tile 从 16 加到 128，
-AI 只从 4.27 涨到 29.59，离交叉点差一个数量级。**调 tile 翻不动 bound，
+交叉点 256 FLOP/B 需要 **N ≥ 1536**——而 n=512 时把 tile 从 16 加到 128，
+AI 只从 4.0615 涨到 29.3333，离交叉点差一个数量级。**调 tile 翻不动 bound，
 是这里的算术决定的，不是调参不够努力。**
 
 **bank 冲突：同一个算子，行宽差 1 个 float**
@@ -370,8 +221,7 @@ PYTHONPATH=src python3 scripts/verify_cpp.py
 ```
 
 `scripts/verify_cpp.py` 是硬门禁：模块缺失直接 `exit 2`（不允许「没构建就算通过」），
-存在时跑 1200 组随机/边界输入的逐值对拍，再量一次同工作量的耗时
-（1M 偏移：`count_transactions` 约 9×、`warp_bank_conflicts` 约 33×，本机 Ryzen 7 5800H）。
+存在时跑 1200 组随机/边界输入的逐值对拍。脚本会再打印一次耗时比，这个比不设门槛，也不进入清单。
 
 写这份代码暴露的真问题不是性能，而是**跨语言语义差**：Python 的 `//` 向下取整，
 C++ 的 `/` 向零截断，`[-1, -128, -129, 0]` 在 Python 里是 3 个事务段、在朴素的 C++
@@ -380,7 +230,7 @@ C++ 的 `/` 向零截断，`[-1, -128, -129, 0]` 在 Python 里是 3 个事务�
 **混合精度：精度是免费的，但必须显式选**
 
 `gkern.ops.mixed_precision` 把「累加精度」写成 IR 里的显式舍入点（`tl.round_bf16`），
-softmax 在四个位置降精度（输入、行最大值、指数结果、归约和）。实测同一个 256×1024 输入：
+softmax 在四个位置降精度（输入、行最大值、指数结果、归约和）。CPU 上同一个 256×1024 输入：
 
 | 累加精度 | 最大绝对误差 | 访存 (B) | FLOP |
 |---|---:|---:|---:|
@@ -391,10 +241,10 @@ softmax 在四个位置降精度（输入、行最大值、指数结果、归约
 数值决策，而不像很多人以为的那样是性能决策。误差大了约 10 万倍这件事，被写成了
 `tests/test_mixed_precision.py` 的断言，防止哪天实现偷偷没降精度却还挂着 bf16 的名字。
 
-**这一格在真实 GPU 上还没量**（Kaggle 每周 GPU 额度 2026-11-01 已用尽：32.75h/30h、
-剩余 0.00h，`kaggle kernels push` 被平台拒绝）。脚本 `benchmarks/triton/bench_bf16_softmax.py`
-已提交、可直接跑，缺口与补齐命令写在 `docs/cloud-reconciliation.md` 最后一节——
-不写「应该差不多」这种话。
+真实 GPU 上 bf16 存储省不省带宽、误差是不是仍是这个量级，都是 UNKNOWN。
+`benchmarks/results/` 里没有 bf16 GPU 结果，也没有 TPU 结果。
+`benchmarks/triton/bench_bf16_softmax.py` 与 `benchmarks/tpu/bench_bf16_softmax_jax.py`
+在没有对应设备时直接退出，不写文件。
 
 > 2026-12-04 追注：这台机器自己就有卡了（见上文「边界」段），所以这一格的
 > 环境阻塞已经解除，缺的只是**排期**——不是能力。同一天新增的
@@ -550,28 +400,12 @@ addmm 写一遍 `C`、gelu 再读一遍写一遍——多出来的 `2·M·N·4` 
 
 ---
 
-**云端实测：T4 上量一次，再回头问模型准不准**
+**归档的 T4 softmax 日志不是 OBSERVED (CPU)**
 
-本仓库其他数字都是 CPU 上可复算的机制演示；唯独这一节是**真实 GPU 实测**，
-两者混用就是自欺，所以证据、脚本、对账三者分开写：
-
-| 项 | 值 |
-|---|---|
-| 平台 | Kaggle 私有 kernel，Tesla T4（40 SM） |
-| 环境 | torch 2.11.0+cu128、triton 3.6.0、Python 3.13.15 |
-| 采集 | `benchmarks/triton/bench_softmax_triton.py`（`do_bench` warmup=25/rep=100） |
-| 证据 | `benchmarks/results/triton_softmax_t4.json`（带 provenance） |
-| 对账 | `benchmarks/analyze_triton.py --write-report` → `docs/cloud-reconciliation.md` |
-
-三条结论（每条都在对账文档里带表）：
-
-1. **模型是严格下界**：实测/预测 = 1.36～1.40，即 71%～74% 的理论带宽；
-   五档 shape 的受限类型判得全对（都是 `memory`），但别把 `predicted_ms` 当成能跑到的时间。
-2. **小 shape 掉到 49%**：cols=512 时占用率不足，模型的问题定义里就没有这一项。
-3. **手写 Triton fused softmax 没稳定赢过 `torch.softmax`**（cols=512 慢 26%，
-   1024/2048 快约 1.08～1.10×，4096/8192 反而慢 3%～5%）。CPU 侧的字节账
-   「融合省掉中间张量」是真的，但它推不出「手写 kernel 更快」——
-   eager 行 softmax 本身已是单遍带宽受限实现。
+`benchmarks/results/triton_softmax_t4.json` 是一份带 provenance 的旧日志。
+`benchmarks/analyze_triton.py` 可以拿它重算「日志里的毫秒 / 模型预测」。
+离线路径和 CI 都不重跑 GPU，所以真实 GPU 行为在本仓库的复算口径里仍然是 UNKNOWN。
+这份日志不能说明什么，写在 `docs/cloud-reconciliation.md`。
 
 ---
 
@@ -579,7 +413,8 @@ addmm 写一遍 `C`、gelu 再读一遍写一遍——多出来的 `2·M·N·4` 
 
 矩阵乘在硬件上不是「一次算完」，而是把输出切成 tile 铺到 SM 上排队。100 个 tile
 铺 40 个 SM：40 + 40 + 20 —— 最后一波一半 SM 空转，整体利用率 0.83。这个账在
-`gkern/schedule/` 里是可复算的整数，不是直觉（数字来自 `benchmarks/results/bench.md`）：
+`gkern/schedule/` 里是可复算的整数，不是直觉（数字来自 `benchmarks/results/bench.md`）。
+表里的「预测 (ms)」用的是 `DeviceInfo.tesla_t4()` 参数卡，不是 T4 墙钟；真实 GPU 时间是 UNKNOWN：
 
 | 形状 | 策略 | 单元数 | 波次 | 利用率 | 边界部分和 | 额外流量 (B) | 预测 (ms) |
 |---|---|---:|---:|---:|---:|---:|---:|
@@ -599,7 +434,7 @@ addmm 写一遍 `C`、gelu 再读一遍写一遍——多出来的 `2·M·N·4` 
    就是为了把这个常见误解钉死。
 2. **split-K 在宽扁大矩阵上几乎免费**：额外流量 26 MB 看着吓人，但同一形状的计算
    时间是 0.21 ms，26 MB 在 320 GB/s 下只要 0.08 ms——被计算盖住，而利用率从
-   0.83 提到 1.00。所以它在这个形状上赢。
+   0.83 提到 1.00。所以模型在这个形状上把它排在前面。这是参数卡上的排序，不是测到的墙钟。
 3. **stream-K 在「输出极小、K 极深」时翻盘**：256×256 的输出只有 4 个 tile，
    naive 利用率 0.1（40 个槽里 36 个空着）；stream-K 以 k-iter 为单元把粒度细 512 倍，
    利用率 0.98，且只在 39 个跨 worker 边界落部分和（5.1 MB），比 split-K×16 的
@@ -609,7 +444,7 @@ addmm 写一遍 `C`、gelu 再读一遍写一遍——多出来的 `2·M·N·4` 
 
 「边界部分和」那一列**不是闭式公式算的**：`streamk_units()` 把 3300 / 2048 次 k-迭代
 真的切成连续区间（分别 139 / 43 段），再从划分里数出「哪些 tile 被多个 worker 累加」。
-闭式 `capacity−1 = 39` 只是上界，本机两个形状恰好都等于 39——凑巧相等不算数，
+闭式 `capacity−1 = 39` 只是上界，这两个形状恰好都等于 39——凑巧相等不算数，
 所以测试断言的是「两套账必须一致」，一旦划分改了而表里的数没改，闸就红。
 
 诚实边界：`predicted_ms` 只含「计算 ÷ 利用率」与「字节 ÷ 带宽」两项，
@@ -679,15 +514,14 @@ addmm 写一遍 `C`、gelu 再读一遍写一遍——多出来的 `2·M·N·4` 
 ## 测试与自检闸
 
 ```bash
-PYTHONPATH=src python3 -m pytest              # 225 passed（2026-12-06 实测：构建了 gkern_cpp，0 skipped）
+PYTHONPATH=src python3 -m pytest              # 238 项（按源码收集）（含 C++ 扩展；未构建扩展时 216 项（按源码收集） + 1 个模块级 skip）
 PYTHONPATH=src python3 scripts/verify_numbers.py            # 重算文档里每个数字
 PYTHONPATH=src python3 scripts/verify_numbers.py --selftest # 证明这个闸会红
 ```
 
-仓库现有 **189 个测试函数**，pytest 收集 **225 条用例**（2026-12-06 实测：构建了
-C++ 扩展时 225 passed / 0 skipped；临时移走 `src/gkern_cpp*.so` 再跑同一套件是
-203 passed / 1 skipped，差的 22 条正是 `tests/test_cpp_kernels.py`）。这个「函数个数」被 `verify_numbers.py` 当断言盯着——
-用例数会随可选扩展变，函数个数不会，所以拿它做机器无关的文档闸。
+仓库现有 **202 个测试函数**（含 C++ 扩展时 pytest 收集 238 条用例；未构建扩展时
+216 项（按源码收集） + 1 个模块级 skip）。个数在上面的清单里，由 `scripts/inventory.py` 对源码重算——
+用例数会随可选扩展变，函数个数不会，所以清单同时记下这两种收集结果。
 
 `scripts/verify_numbers.py` 是「文档数字会漂移」这个问题的可执行对策：它把
 README/文档里出现的每个数值（26.2144 TFLOPS、102.4 GB/s、64/2048 事务、
@@ -734,7 +568,7 @@ README/文档里出现的每个数值（26.2144 TFLOPS、102.4 GB/s、64/2048 �
 - [x] 共享内存分块 GEMM + 复用上界模型（`reuse_bound`：理想 L2 复用下 `AI = N/6 + N/192`，
       n=2048 首次判为 compute；同时证明 smem 本身不改 HBM 字节）
 - [x] `PrivateUse1` 设备后端骨架（设备对象与查询函数接上，分配器 / kernel 缺口清单化）
-- [x] 云端 GPU 实测 + 代价模型对账（T4：`docs/cloud-reconciliation.md`）
+- [x] 归档一份 T4 softmax 日志（离线路径不重跑；见 `docs/cloud-reconciliation.md`）
 - [x] 分块在线 softmax（输入只读一遍，字节账差恰好一整遍输入）
 - [x] 调度层：波量化 + naive / split-K / stream-K / persistent 四种分解的账与推荐
 - [x] C++ 第二实现（pybind11，跨语言语义差用 `floor_div` 钉住）+ bf16 混合精度
@@ -745,7 +579,8 @@ README/文档里出现的每个数值（26.2144 TFLOPS、102.4 GB/s、64/2048 �
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)：三档保真度、IR 为什么是线性指令表、融合不变量的边界、代价模型的两个口径、调度层的波量化与工作分解。
 - [docs/jd-mapping.md](docs/jd-mapping.md)：招聘要求 ↔ 本仓库可运行证据逐条对照，**含三个必须承认的缺口**。
 - [docs/ecosystem.md](docs/ecosystem.md)：正表 30 行 / 28 个唯一仓库，附表 21 行 / 相对正表新增 19 个，全文 51 行 / 47 个唯一仓库（全部 2026-10-31 用 GitHub API 复核）逐个用 GitHub API 验真，含源码入口级阅读路径与失效路径说明。
-- [docs/cloud-reconciliation.md](docs/cloud-reconciliation.md)：唯一的硬件实测证据（T4）与代价模型的对账，含「手写 softmax 没赢过 eager」这条不舒服的结论。
+- [docs/FAILURE_MODES.md](docs/FAILURE_MODES.md)：CPU 模拟器在哪些地方会不报错地给出一个不像真实 GPU 的数。
+- [docs/cloud-reconciliation.md](docs/cloud-reconciliation.md)：一份不由 CI 重跑的 T4 softmax 归档，以及它不能说明什么。UNKNOWN 的格子（bf16 GPU、TPU）保持空白。
 - [docs/domestic-card-notes.md](docs/domestic-card-notes.md)：国产卡（昇腾/vllm-ascend）与 CUDA 侧的 attention 源码对照，逐条判定本仓库哪几条建模假设在 NPU 上直接失效。
 - [docs/papers.md](docs/papers.md)：8 篇论文的文献地图（在线 softmax / GEMM 分解 / 融合 / 代价模型），每篇都标了「能落成本仓库哪个模块的什么改动」与「我们不做的那部分」。
 - [benchmarks/results/bench.md](benchmarks/results/bench.md)：最近一次基准输出（数值墙钟 × 模型预测 × 受限类型 × 融合等式）。
@@ -833,7 +668,9 @@ SELFTEST: 期望变红；若上面仍全绿则这套题无效
 |---|---|---|
 | 同一 axis 的 expr **和** raises 一起红 | 该模块接口/签名被改（如 `DeviceInfo` 默认参数、`wave_stats` 改名） | 读报错栈定位到 `source` 指的那行，先修实现再决定是否改题 |
 | 只有 expr 红、raises 绿 | 数值漂移，不是签名破坏（典型：`peak_flops` 公式或 `shared_bank_conflicts` 计数口径变了） | 用 `verify_numbers.py` 复算确认新值，改代码或改题**两处同改** |
-| `doc/readme` 红而 expr 全绿 | 文档漂移：代码是对的，README 的数字没跟着改 | 只改 README（本仓历史上漂移过两次：58→68→74→141→153 个测试函数） |
+| `doc/readme` 红而 expr 全绿 | 文档漂移：代码是对的，README 的数字没跟着改 | 只改 README（本仓历史上漂移过两次：58→68→74→141→153，历史记录） |
 
 `make eval` 的两段也是有意的：题库红说明「判据本身站不住」，pytest 红说明「实现坏了」。
 两者同时红时先看 pytest——实现坏了，题库红只是它的回声。
+
+[Earlier technical notes and dated results](https://github.com/aidless/gpgpu-kernel-lab/blob/1cfbe901e226753e9c08d08deb902eafc67bfc64/README.md)
