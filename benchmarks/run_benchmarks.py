@@ -2,8 +2,7 @@
 
     PYTHONPATH=src python3 benchmarks/run_benchmarks.py
 
-**这个脚本不测 GPU**（本机没有 GPU，见 README「边界」）。它量的是两件在
-CPU 上也能诚实回答的事：
+**这个脚本只量 CPU 侧**。它量的是两件在 CPU 上也能诚实回答的事：
 
 1. numpy 执行器跑这些形状要多久（这是「真的算了」的实锤）；
 2. 代价模型对同一份 IR 给出的理论下界是多少（这是解析估计）。
@@ -11,6 +10,12 @@ CPU 上也能诚实回答的事：
 两者相差几个数量级是**正常的**：numpy 执行器逐 block 走 Python 循环，
 而模型算的是"如果这些访存/FLOP 发生在设备上"的时间。放在一起的意义是让
 读者一眼看到差距来自哪里，而不是拿其中一个冒充另一个。
+
+> 真卡那一路不在这里，在 :mod:`benchmarks.gpu_bench`（2026-12-04 新增）：
+> 同一批形状用 torch 参考实现跑在 CUDA 上，CUDA events 计时，并报
+> **占实测峰值的百分比**——分母由 :mod:`benchmarks.device_peak` 现量，
+> 不抄规格书。上一版这里写的是「这个脚本不测 GPU（本机没有 GPU）」，
+> 前半句现在仍然成立（本脚本确实不测），前提句在 2026-11 之后作废。
 """
 
 from __future__ import annotations

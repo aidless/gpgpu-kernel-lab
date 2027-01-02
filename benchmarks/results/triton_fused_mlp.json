@@ -1,0 +1,115 @@
+{
+  "device": "NVIDIA GeForce RTX 3060 Laptop GPU",
+  "peak": {
+    "measured_at_unix": 1796439779,
+    "bandwidth_gbps": 314.7,
+    "fp16_tflops": 22.48,
+    "fp32_tflops": 4.62
+  },
+  "rows": [
+    {
+      "shape": "64x32x48",
+      "dtype": "fp32",
+      "triton_ms": 0.02698,
+      "torch_ms": 0.01894,
+      "torch/triton": 0.702,
+      "triton_tflops": 0.007,
+      "triton_pct_of_peak": 0.2,
+      "triton_roofline_x": 318.94,
+      "extra_pass_ms_est": 0.0001,
+      "max_abs_err": 0.000473,
+      "config": "BLOCK_M=32,BLOCK_N=64,BLOCK_K=32,warps=4,stages=3"
+    },
+    {
+      "shape": "64x32x48",
+      "dtype": "fp16",
+      "triton_ms": 0.02775,
+      "torch_ms": 0.02836,
+      "torch/triton": 1.022,
+      "triton_tflops": 0.007,
+      "triton_pct_of_peak": 0.0,
+      "triton_roofline_x": 656.03,
+      "extra_pass_ms_est": 0.0,
+      "max_abs_err": 0.00638,
+      "config": "BLOCK_M=32,BLOCK_N=64,BLOCK_K=32,warps=4,stages=3"
+    },
+    {
+      "shape": "512x512x512",
+      "dtype": "fp32",
+      "triton_ms": 0.06692,
+      "torch_ms": 0.07163,
+      "torch/triton": 1.07,
+      "triton_tflops": 4.011,
+      "triton_pct_of_peak": 86.8,
+      "triton_roofline_x": 1.15,
+      "extra_pass_ms_est": 0.0067,
+      "max_abs_err": 0.000501,
+      "config": "BLOCK_M=64,BLOCK_N=64,BLOCK_K=32,warps=4,stages=3"
+    },
+    {
+      "shape": "512x512x512",
+      "dtype": "fp16",
+      "triton_ms": 0.02765,
+      "torch_ms": 0.03482,
+      "torch/triton": 1.259,
+      "triton_tflops": 9.709,
+      "triton_pct_of_peak": 43.2,
+      "triton_roofline_x": 2.32,
+      "extra_pass_ms_est": 0.0033,
+      "max_abs_err": 0.0313,
+      "config": "BLOCK_M=64,BLOCK_N=64,BLOCK_K=32,warps=4,stages=3"
+    },
+    {
+      "shape": "1024x512x1024",
+      "dtype": "fp32",
+      "triton_ms": 0.18386,
+      "torch_ms": 0.21699,
+      "torch/triton": 1.18,
+      "triton_tflops": 5.84,
+      "triton_pct_of_peak": 126.4,
+      "triton_roofline_x": 0.79,
+      "extra_pass_ms_est": 0.0267,
+      "max_abs_err": 0.000505,
+      "config": "BLOCK_M=64,BLOCK_N=64,BLOCK_K=32,warps=4,stages=3"
+    },
+    {
+      "shape": "1024x512x1024",
+      "dtype": "fp16",
+      "triton_ms": 0.07101,
+      "torch_ms": 0.08197,
+      "torch/triton": 1.154,
+      "triton_tflops": 15.12,
+      "triton_pct_of_peak": 67.3,
+      "triton_roofline_x": 1.49,
+      "extra_pass_ms_est": 0.0133,
+      "max_abs_err": 0.0313,
+      "config": "BLOCK_M=64,BLOCK_N=64,BLOCK_K=32,warps=4,stages=3"
+    },
+    {
+      "shape": "2048x2048x2048",
+      "dtype": "fp32",
+      "triton_ms": 2.79572,
+      "torch_ms": 3.12125,
+      "torch/triton": 1.116,
+      "triton_tflops": 6.145,
+      "triton_pct_of_peak": 133.0,
+      "triton_roofline_x": 0.75,
+      "extra_pass_ms_est": 0.1066,
+      "max_abs_err": 0.000608,
+      "config": "BLOCK_M=128,BLOCK_N=128,BLOCK_K=32,warps=8,stages=3"
+    },
+    {
+      "shape": "2048x2048x2048",
+      "dtype": "fp16",
+      "triton_ms": 0.63437,
+      "torch_ms": 0.67942,
+      "torch/triton": 1.071,
+      "triton_tflops": 27.082,
+      "triton_pct_of_peak": 120.5,
+      "triton_roofline_x": 0.83,
+      "extra_pass_ms_est": 0.0533,
+      "max_abs_err": 0.0631,
+      "config": "BLOCK_M=64,BLOCK_N=128,BLOCK_K=32,warps=4,stages=3"
+    }
+  ]
+}

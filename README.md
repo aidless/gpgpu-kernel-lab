@@ -16,7 +16,7 @@
 
 ## 离线 CPU 路径
 
-依赖装好之后不需要网络，也不需要 GPU。CPU 版 PyTorch 就够。仓库现有 **148 个测试函数**。
+依赖装好之后不需要网络，也不需要 GPU。CPU 版 PyTorch 就够。仓库现有 **202 个测试函数**。
 
 ```bash
 python3 -m venv .venv && . .venv/bin/activate
@@ -29,8 +29,8 @@ bash scripts/offline_cpu.sh
 `examples/quickstart.py`、`benchmarks/run_benchmarks.py`。它不调用 `benchmarks/triton/`
 或 `benchmarks/tpu/`。那些脚本在没有对应设备时退出，并且不写结果文件。
 
-没装 C++ 扩展时 pytest 是 145 passed + 1 个模块级 skip。装了扩展
-（`pip install -e ".[cpp]" --no-build-isolation`）是 167 passed。
+没装 C++ 扩展时 pytest 是 216 项（按源码收集） + 1 个模块级 skip。装了扩展
+（`pip install -e ".[cpp]" --no-build-isolation`）是 238 项（按源码收集）。
 不想安装包时，用 `PYTHONPATH=src` 跑同样的四个入口。
 
 `examples/quickstart.py` 会打印设备参数卡、访存合并、分支发散、算子 IR 与代价、融合字节。
@@ -43,9 +43,9 @@ bash scripts/offline_cpu.sh
 
 | 项 | 个数 |
 |---|---:|
-| test_functions | 148 |
-| pytest_items_with_cpp | 167 |
-| pytest_items_without_cpp | 145 |
+| test_functions | 202 |
+| pytest_items_with_cpp | 238 |
+| pytest_items_without_cpp | 216 |
 | pytest_module_skips_without_cpp | 1 |
 | cpp_pytest_items | 22 |
 | bench_kernel_rows | 9 |
@@ -90,7 +90,7 @@ src/gkern/
 ├── compiler/       Triton 风格编译栈：这一层回答「为什么能更快」
 │   ├── ir.py         Tile / StoreInstr / Program（线性指令表，Tile.id == 指令下标）
 │   ├── dsl.py        追踪器：arange/load/store/exp/sum/dot/... → IR
-│   ├── codegen.py    numpy 执行器（一维线性地址空间，越界读用 clip+where 兜住）
+│   ├── codegen.py    numpy 执行器（一维线性地址空间；连续 tile 走零拷贝视图，越界读用 clip+where 兜住）
 │   ├── costmodel.py  Cost / analyze：由 IR 的 shape/dtype 推访存与 FLOP，给 roofline 受限判断
 │   └── passes.py     can_fuse / fuse_programs（生产者-消费者融合）、autotune（分块枚举）
 ├── ops/            真实算子：这一层回答「能算对吗」
@@ -246,6 +246,158 @@ softmax 在四个位置降精度（输入、行最大值、指数结果、归约
 `benchmarks/triton/bench_bf16_softmax.py` 与 `benchmarks/tpu/bench_bf16_softmax_jax.py`
 在没有对应设备时直接退出，不写文件。
 
+> 2026-12-04 追注：这台机器自己就有卡了（见上文「边界」段），所以这一格的
+> 环境阻塞已经解除，缺的只是**排期**——不是能力。同一天新增的
+> `benchmarks/device_peak.py` 已经把「分母」在 RTX 3060 上量掉了，
+> `benchmarks/gpu_bench.py` 的算子表也有了第一版读数（见下方「真卡基准」）；
+> bf16 softmax 这一格 2026-12-04 傍晚已经量了：`softmax bf16 4096×1024` 0.0582 ms、
+> 288.2 GB/s = 本次分母（314.7）的 **91.6%**，而同一形状的 fp32 是 307.7 GB/s（97.8%）
+> ——**字节减半、时间减半（1.87×）但带宽效率低 6 个点**。下沉到 `benchmarks/gpu_bench.py`
+> 的算子表里，不再是一句「应该差不多」。
+
+---
+
+**真卡基准：先把分母量出来，再报百分比（RTX 3060 Laptop，2026-12-04）**
+
+```bash
+python3 benchmarks/device_peak.py                    # 分母：HBM 带宽 / fp16·bf16·fp32 算力
+PYTHONPATH=src python3 benchmarks/gpu_bench.py       # 算子：真卡计时 + 占实测峰值的百分比
+```
+
+分母（CUDA events；带宽扫 64/256/512/1024 MiB 取最大）已落盘在
+`benchmarks/results/device_peak.json`（`measured_at_unix` 1796439779）：
+
+| 项 | 实测 | 口径 |
+|---|---|---|
+| HBM 带宽 | **314.7 GB/s** | `copy_` 多尺寸取最大，2×字节/时间 |
+| fp16 matmul | **22.48 TFLOP/s** | 4096³ cuBLAS |
+| bf16 matmul | **22.65 TFLOP/s** | 4096³ cuBLAS |
+| fp32 matmul | **4.62 TFLOP/s** | 4096³，TF32 关 |
+
+**算子表（2026-12-04 19:12 那次运行；先烧了 1534 ms 预热把 SM 时钟从空载档拉到
+1425 MHz 再计时，启动地板 15.1 µs，三道门全过。产物就在 `benchmarks/results/`）**
+
+| 算子 | ms | GB/s | TFLOP/s | roofline_ms | roofline× | bound |
+|---|---|---|---|---|---|---|
+| vector_add n=4194304 | 0.1615 | **311.6** | — | 0.1599 | 1.01 | bandwidth-bound |
+| vector_add n=262144 | 0.0044 | 714.4 | — | 0.0100 | 0.44 | launch-bound（工作集 3 MB 进了 L2） |
+| softmax fp32 4096×1024 | 0.1091 | **307.7** | — | 0.1066 | 1.02 | bandwidth-bound |
+| softmax bf16 4096×1024 | 0.0582 | **288.2** | — | 0.0533 | 1.09 | bandwidth-bound |
+| softmax 64×4096 | 0.0080 | 262.6 | — | 0.0067 | 1.20 | launch-bound |
+| matmul fp16 4096³ | 6.9958 | 28.8 | **19.646** | 6.1138 | 1.14 | compute-bound |
+| matmul fp16 1024³ | 0.1452 | 86.7 | 14.790 | 0.0955 | 1.52 | compute-bound |
+| matmul fp32 4096³ | 29.2760 | 6.9 | 4.695 | 29.7487 | 0.98 | compute-bound |
+| fused_mlp 1024×512×1024 | 0.1909 | 44.0 | 5.624 | 0.2324 | 0.82 | compute-bound |
+| fused_mlp 512³ | 0.0680 | 46.3 | 3.948 | 0.0581 | 1.17 | compute-bound |
+
+完整表共 23 行（另有 `max_abs_err` 列，最大 0.163 出现在 fp16 4096³），
+`gpu_bench.py` 的输出格式逐行对应。这里只留十行，因为其余行说的是同一件事。
+
+读数：`vector_add n=4194304` 311.6 GB/s = 本次分母（314.7）的 **99.0%**，是这张表里
+唯一真正吃满 HBM 的行；`softmax fp32 4096×1024` 307.7 GB/s（**97.8%**）是第二行——
+行归约只要工作集够大，同样是带宽受限；bf16 那一行 0.0582 ms 读 288.2 GB/s（**91.6%**），
+**字节减半、时间减半（1.87×）但从没跑过 fp32 的带宽效率**，这才是 bf16 省的是字节
+而不是「数字变漂亮」。`matmul fp16 4096³` 19.646 TFLOP/s = 分母（22.48）的 **87.4%**，
+而 `roofline× 1.14` 大于 1——分母量的是「持续负载下」的峰值，4096³ 只跑 7 ms、时钟还在
+boost 档；同一个 matmul 在 `1024³` 只有 14.790 TFLOP/s（**65.8%**）——边长砍到 1/4、
+FLOP 砍到 1/64，就用不上满卡的并行度。**同一个算子报百分比必须带形状**，否则 66% 和
+87% 会被读成「实现变好了」而其实只是规模变了。`fused_mlp 1024×512×1024` 的
+`roofline× 0.82` 是这张表里离峰值最远的算得出来的行——它既不是小形状也不是 L2 命中，
+是 fp32 融合算子的真实缺口（下一节「访存快路径」的 profile 解释了缺口在解释器不在访存）。
+小形状的 `roofline×` 高达 214，全是 15 µs 启动地板压出来的，`bound` 列标了 `launch-bound`。
+
+**预热这一步是踩出来的**：同一个脚本在 04:12（未预热）与 07:25（预热）两次运行的
+`matmul fp16 4096³` 是 20.103 与 23.083 TFLOP/s，差 **13%**（19:12 这次在预热下是
+19.646，说明**同一口径下不同时刻仍有 15% 的机器噪声**，跨次比较只能到「同一档」）；更早 06:5x 那次没这 13%，
+但小用例比大用例还慢（`n=4096` 0.0111 ms > `n=262144` 0.0099 ms）——空载时 SM 时钟只有
+**210 MHz**，第一批判出来的是时钟爬坡不是算子。现在 `main()` 在第一次计时前先跑
+约 0.6 s 的 2048³ fp16 matmul，并把预热前后的 SM 时钟写进 JSON 的 `warmup` 字段。
+
+**为什么这张表不能随手重跑**：`gpu_bench.py` 有三道门（有没有别人在用卡 → 显存够不够
+→ 同一 kernel 的 p90/p50 是否离散），任何一道不通就 `exit≠0` 且**不写结果**。同日
+04:31 的一次运行被抓了现行：另一个会话的 `llama-server` 占着 4.6 GiB 在算，fp16 `256³`
+被计时成 **25.8 ms**、`roofline×` 冲到 **10327**——同一份代码在安静的卡上是 0.0197 ms。
+那种数不许进表，那次的产物当场删除。**判据不是「空闲显存」：显存空闲不代表 SM 空闲。**
+
+复现（整表约 5 分钟，卡必须空；`--peak-json` 复用上面那份分母，`--peak-max-age-h` 默认 24）：
+
+```bash
+python3 benchmarks/device_peak.py
+PYTHONPATH=src python3 benchmarks/gpu_bench.py --peak-json benchmarks/results/device_peak.json
+PYTHONPATH=src python3 benchmarks/triton_fused_mlp.py     # 融合 MLP：Triton 对照 torch 两段式
+PYTHONPATH=src python3 benchmarks/triton_fused_mlp.py --precision-scan   # ieee/tf32/tf32x3 精度-速度
+PYTHONPATH=src python3 benchmarks/triton_fused_mlp.py --tune             # 扫分块（换卡时）
+```
+
+**融合算子的实测缺口：Triton 把 epilogue 搬进循环尾部（2026-12-04 19:2x）**
+
+`gpu_bench.py` 里 `fused_mlp 1024×512×1024` 的 `roofline× 0.82` 是这张表里离峰值最远
+的一行，原因很具体：torch 的写法 `gelu(addmm(bias, a, w), out=out)` 是**两个 kernel**，
+addmm 写一遍 `C`、gelu 再读一遍写一遍——多出来的 `2·M·N·4` 字节按 314.7 GB/s 算是
+26.7 µs，占 191 µs 的 13%。`benchmarks/triton_fused_mlp.py` 把 bias 与 gelu 搬进
+`tl.dot` 累加循环的尾部，这一趟就不存在了：
+
+| 形状 | dtype | Triton ms | torch ms | torch/Triton | TFLOP/s | 占峰值 | 最大误差 |
+|---|---|---|---|---|---|---|---|
+| 64×32×48 | fp32 | 0.0270 | 0.0189 | 0.70× | 0.007 | 0.2% | 0.000473 |
+| 64×32×48 | fp16 | 0.0278 | 0.0284 | 1.02× | 0.007 | 0.0% | 0.00638 |
+| 512×512×512 | fp32 | 0.0669 | 0.0716 | 1.07× | 4.011 | 86.8% | 0.000501 |
+| 512×512×512 | fp16 | 0.0277 | 0.0348 | **1.26×** | 9.709 | 43.2% | 0.0313 |
+| 1024×512×1024 | fp32 | 0.1839 | 0.2170 | **1.18×** | 5.840 | 126.4% | 0.000505 |
+| 1024×512×1024 | fp16 | 0.0710 | 0.0820 | **1.15×** | 15.120 | 67.3% | 0.0313 |
+| 2048×2048×2048 | fp32 | 2.7957 | 3.1212 | **1.12×** | 6.145 | 133.0% | 0.000608 |
+| 2048×2048×2048 | fp16 | 0.6344 | 0.6794 | 1.07× | 27.082 | 120.5% | 0.0631 |
+
+读数三句：①省掉的正是那一趟——预测 26.7 µs、实测省 33 µs（`1024×512×1024` fp32
+1.18×），同一形状下 Triton 的 `roofline× 0.79` 与 torch 的 0.82 几乎一样，**说明缺口不在
+访存而在「多跑了一趟」**；②fp16 在 2048³ 做到 **27.08 TFLOP/s（分母的 120.5%）**——超过
+100% 不是超频，是分母量的是 4096³ 持续负载、这里跑在 boost 时钟（同一条口径说明第 3 条），
+所以这一行只该看「比 torch 快 1.07×」；③`64×32×48` 的 fp32 是唯一输的一格（**0.70×**，
+27 µs 对 torch 19 µs）——那个形状只有两个 2048 元素的 tile，启动地板的 11.5 µs 已经超过
+一趟 epilogue 的 0.1 µs，融合没有东西可省。
+
+分块不是写死一个：`pick_config()` 按形状分三档（`M<=64` 用 32 行；`M*N>=4e6` 用 128 宽；
+其余 64×64），阈值来自 8 形状 × 8 配置的一次扫描。**默认不用 `triton.autotune`**：本机
+是共享的，`do_bench` 被别人的负载带偏过——2048³ fp16 上它选了 128×128×32/w8（同进程
+0.9062 ms），而 64×128×32/w4 是 0.8143 ms，差 11%。`--autotune` 留着给换卡时用；
+计时改成「Triton 与 torch 交替、重复 3 轮取最小」，因为顺序一换比值就能从 0.80× 翻到
+1.01×（见上文访存快路径那节的同一条教训）。
+
+**精度换速度：TF32 值 1.45×，代价是三位十进制精度（同一脚本 `--precision-scan`）**
+
+上一节说「fp32 大形状追不平 cuBLAS，因为 IEEE fp32 的 `tl.dot` 用不上张量核」——
+那换成 TF32 值多少？这一栏把耗时和**相对 fp64 参考的误差**一起给（只给速度是耍流氓）：
+
+| 形状 | ieee ms | tf32 ms | ieee/tf32 | tf32x3 ms | ieee 相对误差 | tf32 相对误差 | torch TF32 ms |
+|---|---|---|---|---|---|---|---|
+| 512×512×512 | 0.0504 | 0.0347 | **1.45×** | 0.1483 | 5.1e-06 | 8.1e-04 | 0.0590 |
+| 1024×512×1024 | 0.1847 | 0.1286 | **1.44×** | 0.5137 | 4.2e-06 | 7.3e-04 | 0.2558 |
+| 2048×2048×2048 | 3.5538 | 2.3822 | **1.49×** | 9.4734 | 2.4e-06 | 7.7e-04 | 2.2432 |
+
+三句读数：①**TF32 稳定值 1.45–1.49×**，与形状无关——这是「张量核 vs SIMT」的比值，不是
+调参问题；②代价是相对误差从 **4e-6 掉到 8e-4**（约三位十进制），所以「要不要开」是精度
+预算问题，不是快慢问题；③`tf32x3`（三次 TF32 拼回 fp32）误差确实回到 4e-6，但**比 IEEE
+还慢 3 倍**——在这张卡上没有使用价值，列出来是为了别有人以为它「两头都要」。
+
+注意最后两列：全矩阵 `2048³` 上 **cuBLAS 的 TF32（2.2432 ms）比我这个 Triton TF32（2.3822 ms）
+还快 6%**——融合 epilogue 省下的那趟读写（0.107 ms）确实拿到了，但 GEMM 本体仍差一点。
+也就是说：同一精度下 cuBLAS 的 GEMM 更优，我们的优势只在「少跑一趟 epilogue」。
+
+三条口径说明（它们不依赖某个具体数字，先写清楚免得下次读表读错）：
+
+1. **启动地板必须单独量**：64 元素的 `add` 要十几微秒，小形状的 `GB/s` 是它压出来的
+   假带宽，不是 HBM 的功劳。表里 `bound` 列标 `launch-bound` 就是干这个的。
+2. **工作集装进 L2 时 `GB/s` 可以超过 HBM 峰值**——那不是超频，是没在测 HBM，
+   所以 `bound` 列还会标 `cache-resident`。
+3. **`roofline×` 略小于 1 是可能的**：分母是持续负载下量的峰值，短 kernel 跑在 boost
+   时钟上；笔记本 80 W 功耗墙下，这中间的差就是被功耗吃掉的频率。
+
+顺带查出一处口径约定：`gkern` 的代价模型把 `C += A@B` 记成「乘法 2 + 累加 1」= 每 MAC
+3 个 FLOP，而 torch/cuBLAS 惯例是 FMA 记 2 个。证据是 64³、bk=16 时模型恰为
+`524288 × 33/32`，bk=32 时 `× 65/64`——比值只跟随 bk，正是「每步多一次累加」的指纹。
+`benchmarks/gpu_bench.py::check_accounting()` 把这条钉成测试断言，免得两张表的 FLOP 口径
+混用（该断言在 CPU 上就能跑，`tests/test_gpu_bench.py` 里）。
+
 ---
 
 **归档的 T4 softmax 日志不是 OBSERVED (CPU)**
@@ -362,13 +514,13 @@ softmax 在四个位置降精度（输入、行最大值、指数结果、归约
 ## 测试与自检闸
 
 ```bash
-PYTHONPATH=src python3 -m pytest              # 167 passed（含 C++ 扩展；未构建扩展时 145 passed + 1 个模块级 skip）
+PYTHONPATH=src python3 -m pytest              # 238 项（按源码收集）（含 C++ 扩展；未构建扩展时 216 项（按源码收集） + 1 个模块级 skip）
 PYTHONPATH=src python3 scripts/verify_numbers.py            # 重算文档里每个数字
 PYTHONPATH=src python3 scripts/verify_numbers.py --selftest # 证明这个闸会红
 ```
 
-仓库现有 **148 个测试函数**（含 C++ 扩展时 pytest 收集 167 条用例；未构建扩展时
-145 passed + 1 个模块级 skip）。个数在上面的清单里，由 `scripts/inventory.py` 对源码重算——
+仓库现有 **202 个测试函数**（含 C++ 扩展时 pytest 收集 238 条用例；未构建扩展时
+216 项（按源码收集） + 1 个模块级 skip）。个数在上面的清单里，由 `scripts/inventory.py` 对源码重算——
 用例数会随可选扩展变，函数个数不会，所以清单同时记下这两种收集结果。
 
 `scripts/verify_numbers.py` 是「文档数字会漂移」这个问题的可执行对策：它把
@@ -436,3 +588,89 @@ README/文档里出现的每个数值（26.2144 TFLOPS、102.4 GB/s、64/2048 �
 ## 许可证
 
 Apache-2.0，见 [LICENSE](LICENSE)。
+
+---
+
+## 验收标准与复算
+
+本仓判为合格的条件是 `python3 eval/run_cases.py` 通过率必须为 100%（20/20），且 `make eval` 退出码必须为 0；任何一条失败即判为不合格。
+
+**这是一条硬线，没有分档**：19/20 和 0/20 在判据上等价（都是不合格）。想让阈值松动，
+必须同时改这一句和 `eval/cases.jsonl`，不能只改一边——否则「文档说 100%、题库只跑到 19」
+就是一句有出处的假话。
+
+### 题库：`eval/cases.jsonl`（20 条，七键 `id/axis/question/expected/mode/verify/source`）
+
+| axis | 条数 | 这个轴在问什么 | 代表题 |
+|---|---:|---|---|
+| `device/peak` | 1 | 设备解析峰值算力（公式而非实测） | `DeviceInfo().peak_flops_tflops` = 26.2144 TFLOPS |
+| `device/bandwidth` | 1 | 理论显存带宽 | `theoretical_bandwidth_gbps` = 102.4 GB/s |
+| `device/t4-roofline` | 1 | 换一张卡（T4）交叉点是否跟着变 | `crossover_intensity(DeviceInfo.tesla_t4())` = 25.44 FLOP/B |
+| `memory/coalescing` | 2 | 128B 事务计数：连续 vs 跨步 | 相邻 lane 1 个事务；跨步 32 元素 32 个 |
+| `costmodel/roofline` | 1 | 假设机的 roofline 交叉点 | 256.0 FLOP/B |
+| `warp/divergence` | 1 | 分支发散的实测发散率 | `relu_branchy` 正负混合 → 1.0 |
+| `schedule/wave` | 2 | 波量化的末波单元数与非法入参 | `wave_stats(100, 40)` 末波 20；`units=0` 抛 `ValueError` |
+| `schedule/gemm-tiling` | 1 | 输出 tile 数（工作单元粒度） | 1280×1280×528 / 128² → 100 |
+| `schedule/recommend` | 1 | 结论随形状翻转 | T4 上 1280×1280×528 → `split-k` |
+| `schedule/streamk` | 1 | 部分和份数必须从真实划分数出来 | `streamk_partials(...)` = 39（不是闭式 `capacity-1` 猜的） |
+| `ops/softmax` | 2 | 行和归一到 1 + BLOCK_N 护栏 | 8×32 行和偏差 < 1e-5；`block_n=8 < N=16` 抛 `ValueError` |
+| `ops/matmul` | 2 | 分块 GEMM 对拍 numpy + K%BK 护栏 | 64×32 @ 32×48 误差 < 1e-4；`bk=12` 抛 `ValueError` |
+| `smem/bank-conflict` | 1 | 行宽 32 的按列读冲突轮次 | `run_smem_column(32)` → 992 |
+| `smem/padding` | 1 | 行宽 33（+1 padding）冲突归零 | `run_smem_column(33)` → 0 |
+| `doc/readme` | 2 | 文档数字与代码是否仍然一致 | README 的 26.2144 TFLOPS 行、256×256×8192 stream-K 行 |
+
+模式分布：`expr` 15 条（真调本仓 API 后取 `result`）、`raises` 3 条（断言异常类型名）、
+`doc` 2 条（`文件::正则`，只解析本仓文档）。**18 条 expr/raises 全部真跑本仓代码**，
+期望值不是抄 README 来的——改一行实现就会变红，这正是这套题存在的意义。
+
+### 三条命令
+
+```bash
+python3 eval/run_cases.py            # 期望 20/20，rc=0
+python3 eval/run_cases.py --selftest # 期望 19/20，rc=0（把 GP-01 的期望砸成不可能值，必须变红）
+make eval; echo rc=$?                # 期望 rc=0（先跑题库，再跑 154 条 pytest）
+```
+
+`--selftest` 的语义是「证明这套题不是装饰」：它把第一条 case 的 `expected` 篡改成
+`__selftest_impossible_value__`，若仍然 20/20 说明比较逻辑失效（`run_cases.py` 会返回 rc=3）。
+这是 AGENTS.md 第 8/21 条的红→绿两段断言在本题库上的落地。
+
+### 数字怎么复算
+
+1. **期望值全部来自代码**：`expr` 题的 `result` 由 `verify` 里那段代码当场算出，
+   `python3 eval/run_cases.py --save` 会把逐条结果写到 `eval/run-report.json`
+   （`total/passed/failed/failed_by_axis/results`），可以逐条对上。
+2. **与既有闸交叉**：`scripts/verify_numbers.py` 的 `EXPECTED` 表覆盖同一批数字
+   （26.2144 / 102.4 / 256.0 / 992 / 0 ……）。两处不一致说明文档或代码其中一处漂移了，
+   不是「以谁为准」的选择题——先改代码再重算两边。
+3. **复算入口不用安装**：题库和 pytest 都走 `PYTHONPATH=src`（src-layout，裸克隆没装也能跑）。
+   `eval/cases.jsonl` 每条 `verify` 第一行自己把 `src/` 塞进 `sys.path`，所以
+   `python3 eval/run_cases.py` 在仓库根直接可用，不依赖环境变量。
+4. **不许把测量结果当判据**：本题库里没有「耗时 < X ms」这类题目。`bench.json` 里的
+   `wall_ms` 是逐 block 走 Python 循环跑出来的，随机器抖动，把它写进 `expected` 等于
+   把测量当标准。判据只钉**解析值、整数计数、等式与异常类型**。
+
+### 失败归因（按 axis）
+
+`run_cases.py` 不只报一个 `pass_rate`，失败时按 axis 汇总（`failed_by_axis`），
+因为「哪一轴红了」比「红了 1 条」信息量大得多。`--selftest` 的真实输出是：
+
+```
+19/20 cases passed
+失败归因（按 axis）：
+  device/peak: 1 条 —— GP-01
+SELFTEST: 期望变红；若上面仍全绿则这套题无效
+```
+
+三条判读规则（照这个表定位，别一条条猜）：
+
+| 现象 | 归因 | 处置 |
+|---|---|---|
+| 同一 axis 的 expr **和** raises 一起红 | 该模块接口/签名被改（如 `DeviceInfo` 默认参数、`wave_stats` 改名） | 读报错栈定位到 `source` 指的那行，先修实现再决定是否改题 |
+| 只有 expr 红、raises 绿 | 数值漂移，不是签名破坏（典型：`peak_flops` 公式或 `shared_bank_conflicts` 计数口径变了） | 用 `verify_numbers.py` 复算确认新值，改代码或改题**两处同改** |
+| `doc/readme` 红而 expr 全绿 | 文档漂移：代码是对的，README 的数字没跟着改 | 只改 README（本仓历史上漂移过两次：58→68→74→141→153，历史记录） |
+
+`make eval` 的两段也是有意的：题库红说明「判据本身站不住」，pytest 红说明「实现坏了」。
+两者同时红时先看 pytest——实现坏了，题库红只是它的回声。
+
+[Earlier technical notes and dated results](https://github.com/aidless/gpgpu-kernel-lab/blob/1cfbe901e226753e9c08d08deb902eafc67bfc64/README.md)

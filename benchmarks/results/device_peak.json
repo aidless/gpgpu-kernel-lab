@@ -1,0 +1,29 @@
+{
+  "device": "NVIDIA GeForce RTX 3060 Laptop GPU",
+  "compute_capability": "8.6",
+  "total_memory_mib": 5806,
+  "torch_version": "2.14.1+cu130",
+  "measured_at_unix": 1796439779,
+  "method": {
+    "bandwidth_gbps": "torch Tensor.copy_ on fp32 buffers, sweep 64/256/512/1024 MiB, take max of 2*bytes/elapsed, CUDA events",
+    "fp16_tflops": "cuBLAS matmul 4096x4096x4096 fp16, 2*n^3/elapsed, CUDA events",
+    "fp32_tflops": "cuBLAS matmul 4096x4096x4096 fp32 (TF32 off), 2*n^3/elapsed, CUDA events",
+    "clock_state": "nvidia-smi sampled BEFORE and AFTER the load; the SM clock rises under load, so neither endpoint is the in-run clock"
+  },
+  "clock_state_before": {
+    "sm_clock_mhz": 1425,
+    "mem_clock_mhz": 7001,
+    "power_w": 25.4,
+    "temperature_c": 53
+  },
+  "bandwidth_gbps": 314.7,
+  "fp16_tflops": 22.48,
+  "bf16_tflops": 22.65,
+  "fp32_tflops": 4.62,
+  "clock_state_after": {
+    "sm_clock_mhz": 967,
+    "mem_clock_mhz": 7001,
+    "power_w": 74.72,
+    "temperature_c": 60
+  }
+}

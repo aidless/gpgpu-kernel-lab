@@ -7,7 +7,7 @@
 
 | JD 要求 | 本仓库证据（可运行） | status |
 |---|---|---|
-| 熟悉 Linux 开发环境 | 全部开发与 148 个测试函数（收集 167 条用例）在 Linux/CPU 上跑通；`benchmarks/run_benchmarks.py` 产出机器可读 JSON | 覆盖 |
+| 熟悉 Linux 开发环境 | 全部开发与 202 个测试函数（收集 238 条用例）面向 Linux/CPU；`benchmarks/run_benchmarks.py` 产出机器可读 JSON | 覆盖 |
 | 掌握 C++ / Python | Python 全覆盖（`src/gkern/**`）；C++ 有第二实现：`csrc/gkern_cpp.cpp`（pybind11，三个热点函数与 numpy 版**逐值对拍**，并钉住 Python `//` 与 C++ `/` 的取整语义差） | 覆盖（**C++ 是计数层，不是 CUDA 源码**） |
 | 熟悉 CUDA 编程模型及 GPU 执行与内存体系 | `gpgpu/warp.py` 掩码与分支发散、`gpgpu/memory.py` 128B 事务计数与**按 warp 分组**的 bank 冲突、`gpgpu/device.py` SM/寄存器/占用率、`compiler/costmodel.py` roofline 受限判断与复用上界 | 覆盖（**概念与计数层**，非 CUDA 源码） |
 | 熟悉至少一种主流 AI 框架 | PyTorch：`torch.library` 自定义算子（实现/fake/autograd/schema）`+ torch.compile` 自定义后端 `+ FX` 图下沉；Triton 到源码级阅读（见 `docs/ecosystem.md` A 节） | 覆盖 |
@@ -28,7 +28,7 @@
 |---|---|---|
 | a. CPU/GPU 算子优化、并行计算背景 | `schedule/` 波量化与工作分解（100 单元铺 40 槽 → 利用率 0.8333；深 K 小输出 0.1 → stream-K 0.9846）；`ops/matmul.py` 分块 GEMM + `matmul_smem` 共享内存分块 + `autotune` 枚举；合并访存 32× 事务差、发散 lane 效率 0.667、bank 冲突 992 vs 0（行宽 32/33）、复用上界 `AI = N/6 + N/192` 的实测；`SGEMM_CUDA` 优化阶梯（1→12 级）阅读路径 | 覆盖（模型级） |
 | b. TVM/MLIR/XLA/Triton 编译或图算优化 | `compiler/` 自建最小编译栈（含 `docs/papers.md` 的 8 篇论文地图：每篇标了落点与「不做的那部分」）：DSL → IR → pass（融合/分块）→ codegen + 代价模型；`docs/ecosystem.md` C 节给出 MLIR Linalg / TVM `s_tir` / IREE codegen 的**当前有效源码路径**（TVM 2026 已重构，旧教程路径 404） | 覆盖 |
-| c. 国产加速卡经验 | 无**上卡经验**（本机无 GPU，Triton 无 CPU driver，远程主机无卡）；但有源码级对照：`docs/domestic-card-notes.md` 逐行比对 `vllm-ascend` / `Ascend/pytorch` 与 CUDA FA 的分块、dtype、同步、融合边界，并逐条判定本仓库哪几条假设在 NPU 上失效 | 缺口（硬缺口：仍无真卡） |
+| c. 国产加速卡经验 | 无**上卡经验**（本机只有 NVIDIA RTX 3060 Laptop，无任何国产加速卡/NPU；2026-11 版本这里写的「本机无 GPU、Triton 无 CPU driver」已在 2026-12-04 复测后作废）；但有源码级对照：`docs/domestic-card-notes.md` 逐行比对 `vllm-ascend` / `Ascend/pytorch` 与 CUDA FA 的分块、dtype、同步、融合边界，并逐条判定本仓库哪几条假设在 NPU 上失效 | 缺口（硬缺口：仍无国产卡） |
 | d. 异构集群经验 | 无 | 缺口 |
 | e. 大模型优化经验 | 融合/roofline/attention 的算子级能力 + `docs/ecosystem.md` 的 `vllm/platforms`、`vllm-ascend/attention` 阅读清单 | 部分 |
 

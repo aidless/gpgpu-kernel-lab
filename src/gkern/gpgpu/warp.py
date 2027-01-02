@@ -17,8 +17,8 @@ warp 里的 lane 走进不同的分支，硬件不能并行执行两条路径，
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
-from typing import Callable, List, Optional
+from dataclasses import dataclass
+from typing import Callable, Optional
 
 import numpy as np
 
@@ -73,6 +73,8 @@ class DivergenceReport:
 
     @property
     def efficiency(self) -> float:
+        # 分母必须来自各 warp 自己的 warp_size：写死 32 会让 warp_size≠32 的报告
+        # 少算 4 倍效率（2026-12-04 审计发现，见 notes/five-questions-2026-12-04.md）。
         if self.issued_lane_slots == 0:
             return 1.0
         return self.active_lane_cycles / float(self.issued_lane_slots)
